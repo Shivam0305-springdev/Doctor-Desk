@@ -1,0 +1,12 @@
+spring:
+  application:
+    name: docker-desk
+
+  config:
+    import: optional:file:.env[.properties]
+
+
+whatsApp:
+  verification:
+    token: ${META_TEMP_ACCESS_TOKEN}
+    app_secret: ${META_APP_SECRET}
