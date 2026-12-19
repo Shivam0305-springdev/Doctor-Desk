@@ -24,9 +24,6 @@ public class WhatsAppWebhook {
     ) {
         if (mode.equalsIgnoreCase("SUBSCRIBE")
                 && verificationToken.equals(this.verifyToken)) {
-            System.out.println("MODE: " + mode);
-            System.out.println("CHALLENGE: " + challenge);
-            System.out.println("VERIFY_TOKEN: " + verificationToken);
 
             return ResponseEntity.ok(challenge);
         } else {
