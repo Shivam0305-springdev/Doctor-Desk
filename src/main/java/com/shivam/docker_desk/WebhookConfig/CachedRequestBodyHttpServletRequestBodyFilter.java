@@ -6,6 +6,9 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.util.StreamUtils;
 
 import jakarta.servlet.ReadListener;
@@ -18,6 +21,8 @@ import lombok.Getter;
 @Getter
 public class CachedRequestBodyHttpServletRequestBodyFilter extends HttpServletRequestWrapper {
 
+    private final Logger LOG = LoggerFactory.getLogger(CachedRequestBodyHttpServletRequestBodyFilter.class);
+
     private final byte[] cachedBody;
 
     /**
@@ -29,6 +34,7 @@ public class CachedRequestBodyHttpServletRequestBodyFilter extends HttpServletRe
     public CachedRequestBodyHttpServletRequestBodyFilter(HttpServletRequest request) throws IOException {
         super(request);
         this.cachedBody = StreamUtils.copyToByteArray(request.getInputStream());
+        LOG.info("A copy of Incoming Payload is stored in the cached body");
     }
 
     @Override
