@@ -1,6 +1,7 @@
 package com.shivam.docker_desk.controllers;
 
 
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -35,9 +36,8 @@ public class WhatsAppWebhook {
 
     @PostMapping
     public ResponseEntity.BodyBuilder receiveCallbackWebhook(
-            @RequestBody IncomingMessage incomingMessage) {
+            @RequestBody byte[] body, HttpServletRequest request) {
 
-        System.out.println("Received Incoming Message: "+ incomingMessage.toString());
         return ResponseEntity.ok();
     }
 }
