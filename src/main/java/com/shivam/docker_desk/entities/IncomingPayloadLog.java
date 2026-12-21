@@ -5,6 +5,7 @@ import jakarta.persistence.*;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.NoArgsConstructor;
+import lombok.Getter;
 import lombok.Setter;
 
 import java.time.LocalDateTime;
@@ -14,12 +15,14 @@ import java.time.LocalDateTime;
 @Builder
 @AllArgsConstructor
 @NoArgsConstructor
+@Getter
 @Setter
 public class IncomingPayloadLog {
 
 
     @Id
-    @GeneratedValue(strategy = GenerationType.SEQUENCE)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "incomingPayloadLogSeq")
+    @SequenceGenerator(name = "incomingPayloadLogSeq", sequenceName = "incoming_payload_log_seq", allocationSize = 1)
     private Long id;
 
     @Column(name = "incoming_payload", columnDefinition = "bytea")

@@ -19,10 +19,21 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.LocalDateTime;
-import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.regex.Pattern;
 
 
+/**
+ * Verifies Meta WhatsApp webhook callbacks before the POST controller executes.
+ *
+ * <p>Meta computes an HMAC-SHA256 signature from the exact raw request body and places it in
+ * {@code X-Hub-Signature-256}. The interceptor reproduces that signature with WA_APP_SECRET,
+ * compares the values in constant time, and rejects missing or malformed signatures.</p>
+ *
+ * <p>Accepted and rejected payload attempts are recorded in {@code IncomingPayloadLog} for
+ * security auditing. The raw body remains available to downstream processing only after the
+ * signature is successfully verified.</p>
+ */
 @Component
 public class IncomingMessageInterceptor implements HandlerInterceptor {
 
@@ -31,9 +42,14 @@ public class IncomingMessageInterceptor implements HandlerInterceptor {
      * This value is sent by meta.
      */
     private static final String SUPPORTED_ENC_KEY = "sha256=";
+    private static final Pattern SIGNATURE_PATTERN = Pattern.compile("^sha256=[0-9a-fA-F]{64}$");
+    /*
+     * Meta signs each callback with the app secret. Verification must use the exact cached bytes,
+     * not a reserialized or decoded JSON representation, because whitespace changes the signature.
+     */
     private final Logger LOG = LoggerFactory.getLogger(IncomingMessageInterceptor.class);
     private final IncomingPayloadLogRepository incomingPayloadLogRepository;
-    @Value("${whatsApp.verification.app_secret}")
+    @Value("${wa.app-secret}")
     private String appSecret;
 
     public IncomingMessageInterceptor(IncomingPayloadLogRepository incomingPayloadLogRepository) {
@@ -61,12 +77,19 @@ public class IncomingMessageInterceptor implements HandlerInterceptor {
     @Override
     public boolean preHandle(@NonNull HttpServletRequest request, @NonNull HttpServletResponse response, @NonNull Object handler) throws Exception {
 
-        // Received a webhook event from meta for message sent by end user.
+        /*
+         * Create an audit record immediately because every callback, including malformed or
+         * unsigned requests, may represent a security-relevant event. Payload timing is UTC.
+         */
         IncomingPayloadLog incomingPayloadLog = IncomingPayloadLog.builder()
                 .payloadReceivedAt(LocalDateTime.now(Clock.systemUTC()))
                 .build();
 
-        // Just an edge case if the request was not cached so there is no need to read it otherwise the controller will get empty request stream.
+        /*
+         * The body cache filter must wrap the request before this interceptor runs. If the filter
+         * is missing or misconfigured, rejecting the request prevents an empty or reread body from
+         * reaching the controller and avoids an inaccurate signature result.
+         */
         if (!(request instanceof CachedRequestBodyHttpServletRequestBodyFilter cached)) {
             LOG.error("Request is not cached, filter not applied");
             incomingPayloadLog.setPayloadVerified(false);
@@ -79,11 +102,12 @@ public class IncomingMessageInterceptor implements HandlerInterceptor {
 
             byte[] rawPayload = cached.getCachedBody();
             String signatureHeader = request.getHeader("X-Hub-Signature-256");
-            if (signatureHeader == null || !signatureHeader.startsWith(SUPPORTED_ENC_KEY)) {
-                response.sendError(HttpStatus.UNAUTHORIZED.value(), "Missing or invalid X-Hub-Signature-256 header");
+            if (signatureHeader == null || !SIGNATURE_PATTERN.matcher(signatureHeader).matches()) {
+                response.sendError(HttpStatus.FORBIDDEN.value(), "Missing or invalid X-Hub-Signature-256 header");
                 LOG.error("Missing or invalid X-Hub-Signature-256 header");
                 incomingPayloadLog.setPayloadVerified(false);
                 incomingPayloadLog.setIncomingPayload(rawPayload);
+                incomingPayloadLog.setPayloadVerifiedAt(LocalDateTime.now(Clock.systemUTC()));
                 incomingPayloadLog.setReason("Missing or invalid X-Hub-Signature-256 header");
                 return false;
             }
@@ -91,14 +115,18 @@ public class IncomingMessageInterceptor implements HandlerInterceptor {
 
 
 
-            //setting the raw-payload from cache request in incoming payload entity
+            /* Store the exact raw callback bytes in the audit entity before signature processing.
+             * This allows operators to investigate rejected payloads without rerunning Meta traffic.
+             */
             incomingPayloadLog.setIncomingPayload(rawPayload);
 
             if (!isValidSignature(rawPayload, signatureHeader)) {
-                response.sendError(HttpStatus.UNAUTHORIZED.value(), "Invalid webhook signature");
+                response.sendError(HttpStatus.FORBIDDEN.value(), "Invalid webhook signature");
                 LOG.error("Unable to Validate the incoming payload. Reason: Invalid webhook signature");
 
-                // if payload verification failed then setting up the reason, verification date and time.
+                /* Record verification failure details and timestamp for security monitoring.
+                 * Do not log the supplied signature or application secret.
+                 */
                 incomingPayloadLog.setPayloadVerified(false);
                 incomingPayloadLog.setPayloadVerifiedAt(LocalDateTime.now(Clock.systemUTC()));
                 incomingPayloadLog.setReason("Unable to Validate the incoming payload. Reason: Invalid webhook signature");
@@ -107,7 +135,9 @@ public class IncomingMessageInterceptor implements HandlerInterceptor {
 
             LOG.info("Payload verification successful.");
 
-            // if verification passed the setting verified to true.
+            /* Verification passed; mark the audit record before allowing the POST controller
+             * to process the end-user WhatsApp event.
+             */
             incomingPayloadLog.setPayloadVerified(true);
             incomingPayloadLog.setPayloadVerifiedAt(LocalDateTime.now(Clock.systemUTC()));
             return true;
@@ -119,26 +149,29 @@ public class IncomingMessageInterceptor implements HandlerInterceptor {
             return false;
         } finally {
 
-            // persisting the incoming payload and end of validation lifecycle.
-            this.incomingPayloadLogRepository.save(incomingPayloadLog);
+            // Persist the incoming payload and end the validation lifecycle.
+            try {
+                this.incomingPayloadLogRepository.save(incomingPayloadLog);
+            } catch (Exception persistenceException) {
+                LOG.error("Unable to persist webhook verification result", persistenceException);
+            }
         }
     }
 
-    private boolean isValidSignature(byte[] rawPayload, String signatureHeader) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            SecretKeySpec keySpec = new SecretKeySpec(appSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
-            mac.init(keySpec);
-
-            String expectedSignature = SUPPORTED_ENC_KEY + HexFormat.of().formatHex(mac.doFinal(rawPayload));
-
-            return MessageDigest.isEqual(
-                    expectedSignature.getBytes(StandardCharsets.UTF_8),
-                    signatureHeader.getBytes(StandardCharsets.UTF_8)
-            );
-        } catch (Exception e) {
-            LOG.error("Failed to verify Meta webhook signature");
-            throw new IllegalStateException("Failed to verify Meta webhook signature", e);
+    private boolean isValidSignature(byte[] rawPayload, String signatureHeader) throws Exception {
+        if (appSecret == null || appSecret.isBlank()) {
+            LOG.error("Webhook app secret is not configured");
+            return false;
         }
+        Mac mac = Mac.getInstance("HmacSHA256");
+        SecretKeySpec keySpec = new SecretKeySpec(appSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+        mac.init(keySpec);
+
+        String expectedSignature = SUPPORTED_ENC_KEY + HexFormat.of().formatHex(mac.doFinal(rawPayload));
+
+        return MessageDigest.isEqual(
+                expectedSignature.getBytes(StandardCharsets.UTF_8),
+                signatureHeader.toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.UTF_8)
+        );
     }
 }

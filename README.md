@@ -66,7 +66,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 
 | Area | Choice |
 |---|---|
-| Language / Framework | Java 21, Spring Boot 3 |
+| Language / Framework | Java 17, Spring Boot 4 |
 | HTTP client | Spring `RestClient` |
 | Database | PostgreSQL, Flyway migrations |
 | Messaging | WhatsApp Business Cloud API (Meta, direct, no BSP) |
@@ -99,7 +99,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 
 ### Prerequisites
 
-- Java 21, Maven
+- Java 17, Maven
 - PostgreSQL (Docker Compose recommended)
 - ngrok account
 - A Meta app with the **"Connect with customers through WhatsApp"** use case, a WhatsApp Business Account and a phone number (the Meta test number works for development)
@@ -152,6 +152,9 @@ All secrets come from environment variables. Never commit them.
 | `WA_ACCESS_TOKEN` | Bearer token for outgoing Cloud API calls (a temporary token expires in 24h; use a System User token for production) |
 | `WA_PHONE_NUMBER_ID` | Used in the messages API URL (this is not the phone number itself) |
 | `WA_WABA_ID` | WhatsApp Business Account ID |
+| `DB_NAME` | PostgreSQL database name (default: `doctorDesk`) |
+| `DB_USERNAME` | PostgreSQL username (default: `postgres`) |
+| `DB_PASSWORD` | PostgreSQL password (required) |
 
 ```yaml
 # application.yml
