@@ -9,9 +9,9 @@
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
     <groupId>com.shivam</groupId>
-    <artifactId>docker-desk</artifactId>
+    <artifactId>doctor-desk</artifactId>
     <version>0.0.1-SNAPSHOT</version>
-    <name/>
+    <name>Doctor Desk</name>
     <description/>
     <url/>
     <licenses>
@@ -134,9 +134,9 @@
                                 </rule>
                             </rules>
                             <excludes>
-                                <exclude>com/shivam/docker_desk/DockerDeskApplication.class</exclude>
-                                <exclude>com/shivam/docker_desk/Dto/*</exclude>
-                                <exclude>com/shivam/docker_desk/entities/IncomingPayloadLog.class</exclude>
+                                <exclude>com/shivam/doctordesk/DoctorDeskApplication.class</exclude>
+                                <exclude>com/shivam/doctordesk/dto/*</exclude>
+                                <exclude>com/shivam/doctordesk/entity/IncomingPayloadLog.class</exclude>
                             </excludes>
                         </configuration>
                     </execution>

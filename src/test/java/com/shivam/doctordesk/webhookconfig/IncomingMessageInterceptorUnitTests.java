@@ -1,7 +1,7 @@
-package com.shivam.docker_desk.WebhookConfig;
+package com.shivam.doctordesk.webhookconfig;
 
-import com.shivam.docker_desk.entities.IncomingPayloadLog;
-import com.shivam.docker_desk.repositories.IncomingPayloadLogRepository;
+import com.shivam.doctordesk.entity.IncomingPayloadLog;
+import com.shivam.doctordesk.repository.IncomingPayloadLogRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
