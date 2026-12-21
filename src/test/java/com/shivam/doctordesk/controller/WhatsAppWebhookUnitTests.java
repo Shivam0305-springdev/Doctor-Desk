@@ -1,4 +1,4 @@
-package com.shivam.docker_desk.controllers;
+package com.shivam.doctordesk.controller;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;

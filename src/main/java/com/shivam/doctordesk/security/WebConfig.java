@@ -1,11 +1,11 @@
-package com.shivam.docker_desk.security;
+package com.shivam.doctordesk.security;
 
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
-import com.shivam.docker_desk.WebhookConfig.IncomingMessageInterceptor;
+import com.shivam.doctordesk.webhookconfig.IncomingMessageInterceptor;
 
 @Configuration
 public class WebConfig implements WebMvcConfigurer {

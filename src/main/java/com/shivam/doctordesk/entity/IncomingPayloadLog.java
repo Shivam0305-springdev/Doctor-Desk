@@ -1,4 +1,4 @@
-package com.shivam.docker_desk.entities;
+package com.shivam.doctordesk.entity;
 
 
 import jakarta.persistence.*;

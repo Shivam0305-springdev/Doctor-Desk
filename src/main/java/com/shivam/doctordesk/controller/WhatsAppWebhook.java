@@ -1,4 +1,4 @@
-package com.shivam.docker_desk.controllers;
+package com.shivam.doctordesk.controller;
 
 
 import java.nio.charset.StandardCharsets;

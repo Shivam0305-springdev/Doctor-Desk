@@ -1,4 +1,4 @@
-package com.shivam.docker_desk;
+package com.shivam.doctordesk;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;

@@ -1,4 +1,4 @@
-package com.shivam.docker_desk.WebhookConfig;
+package com.shivam.doctordesk.webhookconfig;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ReadListener;
