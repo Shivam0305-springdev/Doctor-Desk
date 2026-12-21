@@ -1,7 +1,8 @@
 package com.shivam.doctordesk.security;
 
-import com.shivam.doctordesk.webhookconfig.IncomingMessageInterceptor;
-import com.shivam.doctordesk.repository.IncomingPayloadLogRepository;
+import com.shivam.doctordesk.metaConfig.security.WebConfig;
+import com.shivam.doctordesk.metaConfig.webhookconfig.IncomingMessageInterceptor;
+import com.shivam.doctordesk.metaConfig.repository.IncomingPayloadLogRepository;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistration;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;

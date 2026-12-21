@@ -24,3 +24,5 @@ spring:
 wa:
   verify-token: ${WA_VERIFY_TOKEN}
   app-secret: ${WA_APP_SECRET}
+  api-version: v25.0
+  business_phn_no_id: 1593663973819675
