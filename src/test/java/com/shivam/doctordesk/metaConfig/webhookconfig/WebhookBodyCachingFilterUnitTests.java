@@ -1,4 +1,4 @@
-package com.shivam.doctordesk.metaConfig.controller.webhookconfig;
+package com.shivam.doctordesk.metaConfig.webhookconfig;
 
 import com.shivam.doctordesk.metaConfig.webhookconfig.CachedRequestBodyHttpServletRequestBodyFilter;
 import com.shivam.doctordesk.metaConfig.webhookconfig.WebhookBodyCachingFilter;

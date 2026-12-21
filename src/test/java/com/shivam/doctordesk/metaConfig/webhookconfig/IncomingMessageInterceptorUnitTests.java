@@ -1,4 +1,4 @@
-package com.shivam.doctordesk.metaConfig.controller.webhookconfig;
+package com.shivam.doctordesk.metaConfig.webhookconfig;
 
 import com.shivam.doctordesk.metaConfig.entity.IncomingPayloadLog;
 import com.shivam.doctordesk.metaConfig.repository.IncomingPayloadLogRepository;

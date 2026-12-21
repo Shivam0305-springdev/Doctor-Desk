@@ -1,4 +1,4 @@
-package com.shivam.doctordesk.controller;
+package com.shivam.doctordesk.metaConfig.controller;
 
 import com.shivam.doctordesk.metaConfig.controller.WhatsAppWebhook;
 import org.junit.jupiter.api.BeforeEach;

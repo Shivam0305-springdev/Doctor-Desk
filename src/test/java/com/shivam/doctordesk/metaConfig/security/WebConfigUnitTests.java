@@ -1,4 +1,4 @@
-package com.shivam.doctordesk.security;
+package com.shivam.doctordesk.metaConfig.security;
 
 import com.shivam.doctordesk.metaConfig.security.WebConfig;
 import com.shivam.doctordesk.metaConfig.webhookconfig.IncomingMessageInterceptor;
