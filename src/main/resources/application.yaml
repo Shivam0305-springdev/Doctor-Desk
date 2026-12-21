@@ -7,20 +7,20 @@ spring:
 
   datasource:
     url: jdbc:postgresql://localhost:5432/${DB_NAME:doctorDesk}
-    username: postgres
-    password: secret
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD}
 
   jpa:
     hibernate:
-      ddl-auto: create-drop
-    show-sql: true
-    properties:
-      hibernate:
-        format_sql: true
+      ddl-auto: validate
+    open-in-view: false
+    show-sql: false
+
+  flyway:
+    enabled: true
 
 
-# WHATSAPP - META CONNECTION AND SECRETS
-whatsApp:
-  verification:
-    token: ${META_TEMP_ACCESS_TOKEN}
-    app_secret: ${META_APP_SECRET}
+# WhatsApp Meta webhook configuration for end-user message callbacks.
+wa:
+  verify-token: ${WA_VERIFY_TOKEN}
+  app-secret: ${WA_APP_SECRET}

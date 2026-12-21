@@ -7,8 +7,6 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.util.StreamUtils;
 
 import jakarta.servlet.ReadListener;
@@ -18,10 +16,21 @@ import jakarta.servlet.http.HttpServletRequestWrapper;
 import lombok.Getter;
 
 
+/**
+ * HTTP request wrapper that preserves the raw bytes of a Meta webhook callback.
+ *
+ * <p>The original Servlet input stream can only be read once. This wrapper copies it into
+ * memory and exposes a replayable {@link ServletInputStream}, allowing the signature
+ * interceptor and the Spring controller to read the same request payload independently.</p>
+ */
 @Getter
 public class CachedRequestBodyHttpServletRequestBodyFilter extends HttpServletRequestWrapper {
 
-    private final Logger LOG = LoggerFactory.getLogger(CachedRequestBodyHttpServletRequestBodyFilter.class);
+    /*
+     * Limit Meta callback buffering to prevent an unexpectedly large request from
+     * consuming excessive application memory. This is a defensive bound for POST payloads.
+     */
+    private static final int MAX_BODY_SIZE = 1024 * 1024;
 
     private final byte[] cachedBody;
 
@@ -33,8 +42,13 @@ public class CachedRequestBodyHttpServletRequestBodyFilter extends HttpServletRe
      */
     public CachedRequestBodyHttpServletRequestBodyFilter(HttpServletRequest request) throws IOException {
         super(request);
+        if (request.getContentLengthLong() > MAX_BODY_SIZE) {
+            throw new IOException("Webhook payload exceeds the 1 MB size limit");
+        }
         this.cachedBody = StreamUtils.copyToByteArray(request.getInputStream());
-        LOG.info("A copy of Incoming Payload is stored in the cached body");
+        if (this.cachedBody.length > MAX_BODY_SIZE) {
+            throw new IOException("Webhook payload exceeds the 1 MB size limit");
+        }
     }
 
     @Override
