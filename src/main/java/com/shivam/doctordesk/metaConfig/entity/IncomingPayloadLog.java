@@ -1,4 +1,4 @@
-package com.shivam.doctordesk.entity;
+package com.shivam.doctordesk.metaConfig.entity;
 
 
 import jakarta.persistence.*;

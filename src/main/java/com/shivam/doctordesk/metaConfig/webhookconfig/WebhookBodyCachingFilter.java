@@ -1,4 +1,4 @@
-package com.shivam.doctordesk.webhookconfig;
+package com.shivam.doctordesk.metaConfig.webhookconfig;
 
 import java.io.IOException;
 
