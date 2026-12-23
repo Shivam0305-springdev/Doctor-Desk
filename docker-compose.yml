@@ -16,7 +16,6 @@ services:
     command:
       - http
       - host.docker.internal:8080
-      - --url=https://caviar-chemicals-quack.ngrok-free.dev
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
