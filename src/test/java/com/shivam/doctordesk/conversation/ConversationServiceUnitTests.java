@@ -1,0 +1,792 @@
+package com.shivam.doctordesk.conversation;
+
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
+
+import com.shivam.doctordesk.booking.BookingService;
+import com.shivam.doctordesk.common.JsonSupport;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.AppointmentView;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.SlotWindow;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Doctor;
+import com.shivam.doctordesk.infrastructure.persistence.MessageLogRepository;
+import com.shivam.doctordesk.infrastructure.persistence.SessionRepository;
+import com.shivam.doctordesk.infrastructure.persistence.SessionRepository.ChatSession;
+import com.shivam.doctordesk.support.TestJson;
+import com.shivam.doctordesk.whatsapp.inbound.InboundMessage;
+import com.shivam.doctordesk.whatsapp.inbound.InboundMessage.Kind;
+import com.shivam.doctordesk.whatsapp.outbound.OutMsg;
+
+import static com.shivam.doctordesk.support.OutMsgs.allOptionIds;
+import static com.shivam.doctordesk.support.OutMsgs.body;
+import static com.shivam.doctordesk.support.OutMsgs.optionIds;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class ConversationServiceUnitTests {
+
+    private static final ZoneId ZONE = ZoneId.of("Asia/Kolkata");
+    private static final String PHONE = "+919800000001";
+    private static final UUID SESSION_ID = UUID.randomUUID();
+    private static final UUID PATIENT_ID = UUID.randomUUID();
+    private static final Clinic CLINIC =
+            new Clinic(UUID.randomUUID(), "Test Clinic", "pnid-1", "+91 80 0000 0000", ZONE, 15);
+    private static final Doctor DR_A = new Doctor(UUID.randomUUID(), "Dr A", "General");
+    private static final Doctor DR_B = new Doctor(UUID.randomUUID(), "Dr B", null);
+
+    private ClinicRepository clinics;
+    private BookingRepository booking;
+    private SessionRepository sessions;
+    private MessageLogRepository messageLog;
+    private BookingService bookingService;
+    private HandoffNotifier handoff;
+    private JsonSupport json;
+    private ConversationService service;
+
+    @BeforeEach
+    void setUp() {
+        clinics = mock(ClinicRepository.class);
+        booking = mock(BookingRepository.class);
+        sessions = mock(SessionRepository.class);
+        messageLog = mock(MessageLogRepository.class);
+        bookingService = mock(BookingService.class);
+        handoff = mock(HandoffNotifier.class);
+        json = TestJson.support();
+        service = new ConversationService(clinics, booking, sessions, messageLog, bookingService, handoff, json);
+
+        when(messageLog.insertInbound(eq(CLINIC.id()), any())).thenReturn(true);
+        when(booking.upsertPatient(CLINIC.id(), PHONE)).thenReturn(PATIENT_ID);
+        when(clinics.findDoctor(CLINIC.id(), DR_A.id())).thenReturn(Optional.of(DR_A));
+        when(clinics.findDoctor(CLINIC.id(), DR_B.id())).thenReturn(Optional.of(DR_B));
+        givenSession(State.IDLE, SessionContext.empty(), Duration.ZERO);
+    }
+
+    // ------------------------------------------------------------------ fixtures
+
+    private static LocalDate tomorrow() {
+        return LocalDate.now(ZONE).plusDays(1);
+    }
+
+    private static String dateId(LocalDate date) {
+        return "date_" + date;
+    }
+
+    /** Row ids of the date list: today plus the next 6 days, then the main-menu row. */
+    private static List<String> dateListIds() {
+        LocalDate today = LocalDate.now(ZONE);
+        List<String> ids = new java.util.ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            ids.add(dateId(today.plusDays(i)));
+        }
+        ids.add("menu");
+        return ids;
+    }
+
+    private static InboundMessage text(String body) {
+        return new InboundMessage("wamid-1", PHONE, Kind.TEXT, body, null, "TEXT");
+    }
+
+    private static InboundMessage reply(String id) {
+        return new InboundMessage("wamid-1", PHONE, Kind.REPLY, "title", id, "INTERACTIVE");
+    }
+
+    private static InboundMessage media(String type) {
+        return new InboundMessage("wamid-1", PHONE, Kind.UNSUPPORTED, null, null, type);
+    }
+
+    private static SlotWindow window(Doctor doctor, LocalDate date, int capacity, int booked) {
+        return new SlotWindow(UUID.randomUUID(), doctor.id(), date, "W",
+                LocalTime.of(10, 0), LocalTime.of(11, 0), capacity, booked);
+    }
+
+    private void givenSession(State state, SessionContext ctx, Duration age) {
+        when(sessions.lockOrCreate(CLINIC.id(), PHONE)).thenReturn(
+                new ChatSession(SESSION_ID, state.name(), json.toJson(ctx), OffsetDateTime.now().minus(age)));
+    }
+
+    private State savedState() {
+        ArgumentCaptor<String> state = ArgumentCaptor.forClass(String.class);
+        verify(sessions).save(eq(SESSION_ID), state.capture(), anyString());
+        return State.valueOf(state.getValue());
+    }
+
+    private SessionContext savedContext() {
+        ArgumentCaptor<String> ctx = ArgumentCaptor.forClass(String.class);
+        verify(sessions).save(eq(SESSION_ID), anyString(), ctx.capture());
+        return json.fromJson(ctx.getValue(), SessionContext.class);
+    }
+
+    // ------------------------------------------------------------------ pipeline
+
+    @Test
+    void duplicateInboundIsIgnoredWithoutTouchingSession() {
+        when(messageLog.insertInbound(eq(CLINIC.id()), any())).thenReturn(false);
+
+        assertThat(service.handle(CLINIC, text("hi"))).isEmpty();
+        verifyNoInteractions(sessions);
+        verify(booking, never()).upsertPatient(any(), any());
+    }
+
+    @Test
+    void corruptSessionContextIsResetInsteadOfFailing() {
+        when(sessions.lockOrCreate(CLINIC.id(), PHONE)).thenReturn(
+                new ChatSession(SESSION_ID, State.AWAITING_DATE.name(), "{broken", OffsetDateTime.now()));
+        when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, DR_B));
+
+        // Without a doctor in context the date step cannot continue, so booking restarts.
+        service.handle(CLINIC, reply(dateId(tomorrow())));
+
+        assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+        verify(booking, never()).findOpenWindows(any(), any(), any());
+    }
+
+    // ------------------------------------------------------------------ global commands
+
+    @Nested
+    class GlobalCommands {
+
+        @ParameterizedTest
+        @ValueSource(strings = {"hi", "Menu", "  HELLO ", "namaste"})
+        void menuWordsShowMainMenu(String word) {
+            givenSession(State.AWAITING_DATE, SessionContext.empty().withDoctor(DR_A.id()), Duration.ZERO);
+
+            List<OutMsg> out = service.handle(CLINIC, text(word));
+
+            assertThat(out).hasSize(1);
+            assertThat(optionIds(out.get(0))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+            assertThat(savedContext()).isEqualTo(SessionContext.empty());
+        }
+
+        @Test
+        void menuButtonShowsMainMenu() {
+            List<OutMsg> out = service.handle(CLINIC, reply("menu"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"I have chest pain", "heart attack!", "seene me dard ho raha hai", "saans nahi aa rahi",
+                "behosh ho gaye"})
+        void emergencyKeywordsGetEmergencyReplyAndKeepState(String message) {
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id());
+            givenSession(State.AWAITING_DATE, ctx, Duration.ZERO);
+
+            List<OutMsg> out = service.handle(CLINIC, text(message));
+
+            assertThat(out).hasSize(1);
+            assertThat(body(out.get(0))).contains("112").contains(CLINIC.displayPhone());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext()).isEqualTo(ctx);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void emergencyIsAnsweredEvenDuringHumanHandoff() {
+            givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ZERO);
+
+            List<OutMsg> out = service.handle(CLINIC, text("accident"));
+
+            assertThat(body(out.get(0))).contains("112");
+        }
+    }
+
+    // ------------------------------------------------------------------ human handoff
+
+    @Nested
+    class HumanHandoff {
+
+        @Test
+        void receptionButtonHandsOff() {
+            List<OutMsg> out = service.handle(CLINIC, reply("reception"));
+
+            assertThat(out).hasSize(1);
+            assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+            verify(handoff).requested(CLINIC, PHONE);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"talk to someone", "need a human", "connect me to reception"})
+        void receptionKeywordsHandOff(String message) {
+            service.handle(CLINIC, text(message));
+
+            assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+            verify(handoff).requested(CLINIC, PHONE);
+        }
+
+        @Test
+        void unrecognisedFreeTextWhenIdleHandsOff() {
+            service.handle(CLINIC, text("what are your fees?"));
+
+            assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+            assertThat(savedContext()).isEqualTo(SessionContext.empty());
+            verify(handoff).requested(CLINIC, PHONE);
+        }
+
+        @Test
+        void unrecognisedFreeTextAfterBookingHandsOff() {
+            givenSession(State.BOOKED_EXPECTED, SessionContext.empty(), Duration.ZERO);
+
+            service.handle(CLINIC, text("thanks, see you"));
+
+            assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+            verify(handoff).requested(CLINIC, PHONE);
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = State.class, names = {"AWAITING_DOCTOR", "AWAITING_WINDOW", "AWAITING_CONFIRM"})
+        void freeTextMidBookingHandsOff(State state) {
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id()).withDate(tomorrow().toString());
+            givenSession(state, ctx, Duration.ZERO);
+
+            // Contains "doctor", which would start booking from IDLE, but booking keywords are ignored mid-flow.
+            service.handle(CLINIC, text("which doctor is best for knee pain"));
+
+            assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+            assertThat(savedContext()).isEqualTo(SessionContext.empty());
+            verify(handoff).requested(CLINIC, PHONE);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"IMAGE", "AUDIO", "LOCATION", "UNKNOWN"})
+        void unsupportedMediaHandsOff(String type) {
+            givenSession(State.AWAITING_WINDOW, SessionContext.empty().withDoctor(DR_A.id()), Duration.ZERO);
+
+            service.handle(CLINIC, media(type));
+
+            assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+            verify(handoff).requested(CLINIC, PHONE);
+        }
+
+        @Test
+        void botStaysSilentDuringHandoff() {
+            givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(1));
+
+            assertThat(service.handle(CLINIC, text("are you there?"))).isEmpty();
+            assertThat(service.handle(CLINIC, reply("book"))).isEmpty();
+
+            verify(sessions, never()).save(any(), any(), any());
+            verify(sessions, org.mockito.Mockito.times(2)).touchInbound(SESSION_ID);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void menuWordEndsHandoff() {
+            givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(1));
+
+            List<OutMsg> out = service.handle(CLINIC, text("menu"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+
+        @Test
+        void handoffExpiresAfterTwelveHours() {
+            givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(13));
+
+            // A stale button would be ignored during handoff; after expiry it falls back to the menu.
+            List<OutMsg> out = service.handle(CLINIC, reply("some_old_button"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+    }
+
+    // ------------------------------------------------------------------ stale / invalid template taps
+
+    @Nested
+    class StaleButtons {
+
+        @Test
+        void unknownButtonWhenIdleShowsMenuInsteadOfHandoff() {
+            List<OutMsg> out = service.handle(CLINIC, reply("date_today"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void invalidDoctorButtonRepromptsDoctorList() {
+            givenSession(State.AWAITING_DOCTOR, SessionContext.empty(), Duration.ZERO);
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, DR_B));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("doc_" + UUID.randomUUID()));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(0))).isEmpty();
+            assertThat(optionIds(out.get(1))).containsExactly("doc_" + DR_A.id(), "doc_" + DR_B.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void invalidDateButtonRepromptsDateChoice() {
+            givenSession(State.AWAITING_DATE, SessionContext.empty().withDoctor(DR_A.id()), Duration.ZERO);
+
+            List<OutMsg> out = service.handle(CLINIC, reply("date_next_year"));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(1))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void windowFromAnotherDateRepromptsWindowList() {
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id()).withDate(tomorrow().toString());
+            givenSession(State.AWAITING_WINDOW, ctx, Duration.ZERO);
+            SlotWindow other = window(DR_A, tomorrow().plusDays(3), 5, 0);
+            SlotWindow open = window(DR_A, tomorrow(), 5, 0);
+            when(booking.findWindow(CLINIC.id(), other.id())).thenReturn(Optional.of(other));
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), tomorrow())).thenReturn(List.of(open));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("win_" + other.id()));
+
+            assertThat(optionIds(out.get(1))).containsExactly("win_" + open.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void unknownButtonOnConfirmRepromptsConfirmation() {
+            SlotWindow w = window(DR_A, tomorrow(), 5, 0);
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id())
+                    .withDate(tomorrow().toString()).withWindow(w.id().toString());
+            givenSession(State.AWAITING_CONFIRM, ctx, Duration.ZERO);
+            when(booking.findWindow(CLINIC.id(), w.id())).thenReturn(Optional.of(w));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("yes_please"));
+
+            assertThat(optionIds(out.get(1))).containsExactly("confirm_yes", "confirm_change", "menu");
+            assertThat(savedState()).isEqualTo(State.AWAITING_CONFIRM);
+            verify(bookingService, never()).book(any(), any(), any(), any(), any());
+        }
+    }
+
+    // ------------------------------------------------------------------ booking flow
+
+    @Nested
+    class BookingFlow {
+
+        @Test
+        void bookWithSeveralDoctorsShowsDoctorList() {
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, DR_B));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("book"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("doc_" + DR_A.id(), "doc_" + DR_B.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+        }
+
+        @Test
+        void bookingKeywordInIdleStartsBooking() {
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, DR_B));
+
+            service.handle(CLINIC, text("I want to book an appointment"));
+
+            assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void bookWithSingleDoctorSkipsDoctorChoice() {
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("book"));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext().doctorId()).isEqualTo(DR_A.id().toString());
+        }
+
+        @Test
+        void bookWithNoDoctorsReturnsToMenu() {
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("book"));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+
+        @Test
+        void choosingDoctorMovesToDate() {
+            givenSession(State.AWAITING_DOCTOR, SessionContext.empty(), Duration.ZERO);
+
+            List<OutMsg> out = service.handle(CLINIC, reply("doc_" + DR_B.id()));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext()).isEqualTo(new SessionContext(DR_B.id().toString(), null, null));
+        }
+
+        @Test
+        void choosingDateWithOpenWindowsShowsWindows() {
+            givenSession(State.AWAITING_DATE, SessionContext.empty().withDoctor(DR_A.id()), Duration.ZERO);
+            SlotWindow w1 = window(DR_A, tomorrow(), 5, 1);
+            SlotWindow w2 = window(DR_A, tomorrow(), 5, 4);
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), tomorrow())).thenReturn(List.of(w1, w2));
+
+            List<OutMsg> out = service.handle(CLINIC, reply(dateId(tomorrow())));
+
+            assertThat(optionIds(out.get(0))).containsExactly("win_" + w1.id(), "win_" + w2.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+            assertThat(savedContext().date()).isEqualTo(tomorrow().toString());
+        }
+
+        @Test
+        void todayHidesWindowsThatHaveAlreadyEnded() {
+            LocalDate today = LocalDate.now(ZONE);
+            givenSession(State.AWAITING_DATE, SessionContext.empty().withDoctor(DR_A.id()), Duration.ZERO);
+            SlotWindow ended = new SlotWindow(UUID.randomUUID(), DR_A.id(), today, "E",
+                    LocalTime.MIN, LocalTime.MIN.plusNanos(1), 5, 0);
+            SlotWindow later = new SlotWindow(UUID.randomUUID(), DR_A.id(), today, "L",
+                    LocalTime.of(23, 58), LocalTime.MAX, 5, 0);
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), today)).thenReturn(List.of(ended, later));
+
+            List<OutMsg> out = service.handle(CLINIC, reply(dateId(today)));
+
+            assertThat(allOptionIds(out)).contains("win_" + later.id()).doesNotContain("win_" + ended.id());
+        }
+
+        @Test
+        void choosingDateWithoutWindowsOffersAnotherDay() {
+            givenSession(State.AWAITING_DATE, SessionContext.empty().withDoctor(DR_A.id()), Duration.ZERO);
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), tomorrow())).thenReturn(List.of());
+
+            List<OutMsg> out = service.handle(CLINIC, reply(dateId(tomorrow())));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext().date()).isNull();
+        }
+
+        @Test
+        void choosingWindowWithSeatsMovesToConfirm() {
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id()).withDate(tomorrow().toString());
+            givenSession(State.AWAITING_WINDOW, ctx, Duration.ZERO);
+            SlotWindow w = window(DR_A, tomorrow(), 5, 2);
+            when(booking.findWindow(CLINIC.id(), w.id())).thenReturn(Optional.of(w));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("win_" + w.id()));
+
+            assertThat(optionIds(out.get(0))).containsExactly("confirm_yes", "confirm_change", "menu");
+            assertThat(savedState()).isEqualTo(State.AWAITING_CONFIRM);
+            assertThat(savedContext().windowId()).isEqualTo(w.id().toString());
+        }
+
+        @Test
+        void choosingWindowThatJustFilledShowsRemainingWindows() {
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id()).withDate(tomorrow().toString());
+            givenSession(State.AWAITING_WINDOW, ctx, Duration.ZERO);
+            SlotWindow full = window(DR_A, tomorrow(), 5, 5);
+            SlotWindow open = window(DR_A, tomorrow(), 5, 0);
+            when(booking.findWindow(CLINIC.id(), full.id())).thenReturn(Optional.of(full));
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), tomorrow())).thenReturn(List.of(open));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("win_" + full.id()));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(1))).containsExactly("win_" + open.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+        }
+
+        private SlotWindow givenAwaitingConfirm() {
+            SlotWindow w = window(DR_A, tomorrow(), 5, 2);
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id())
+                    .withDate(tomorrow().toString()).withWindow(w.id().toString());
+            givenSession(State.AWAITING_CONFIRM, ctx, Duration.ZERO);
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), tomorrow())).thenReturn(List.of(w));
+            return w;
+        }
+
+        @Test
+        void confirmBooksAppointment() {
+            SlotWindow w = givenAwaitingConfirm();
+            UUID appointmentId = UUID.randomUUID();
+            when(bookingService.book(CLINIC.id(), PATIENT_ID, DR_A.id(), w.id(), "Dr A")).thenReturn(
+                    new BookingService.Booked(appointmentId, 3, "Expected ~10:20 AM (subject to queue)",
+                            tomorrow(), w.start(), w.end(), "Dr A"));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(out).hasSize(1);
+            assertThat(out.get(0).appointmentId()).isEqualTo(appointmentId);
+            assertThat(body(out.get(0))).contains("Queue number: 3");
+            assertThat(savedState()).isEqualTo(State.BOOKED_EXPECTED);
+            assertThat(savedContext()).isEqualTo(SessionContext.empty());
+        }
+
+        @Test
+        void confirmWhenWindowFilledGoesBackToWindows() {
+            SlotWindow w = givenAwaitingConfirm();
+            when(bookingService.book(any(), any(), any(), any(), any())).thenReturn(new BookingService.Full());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(1))).containsExactly("win_" + w.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+            assertThat(savedContext().windowId()).isNull();
+        }
+
+        @Test
+        void confirmWhenAlreadyBookedEndsFlow() {
+            givenAwaitingConfirm();
+            when(bookingService.book(any(), any(), any(), any(), any())).thenReturn(new BookingService.AlreadyBooked());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("myappts", "menu");
+            assertThat(savedState()).isEqualTo(State.BOOKED_EXPECTED);
+        }
+
+        @Test
+        void confirmWithMissingContextRestartsBooking() {
+            givenSession(State.AWAITING_CONFIRM, SessionContext.empty(), Duration.ZERO);
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, DR_B));
+
+            service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+            verify(bookingService, never()).book(any(), any(), any(), any(), any());
+        }
+
+        @Test
+        void changeSlotReturnsToWindows() {
+            SlotWindow w = givenAwaitingConfirm();
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_change"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("win_" + w.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+        }
+
+        @Test
+        void bookingFlowExpiresAfterThirtyMinutes() {
+            givenSession(State.AWAITING_DATE, SessionContext.empty().withDoctor(DR_A.id()), Duration.ofMinutes(31));
+
+            List<OutMsg> out = service.handle(CLINIC, reply(dateId(tomorrow())));
+
+            assertThat(optionIds(out.get(0))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+            verify(booking, never()).findOpenWindows(any(), any(), any());
+        }
+    }
+
+    // ------------------------------------------------------------------ date step (list + typed dates)
+
+    @Nested
+    class DateStep {
+
+        @BeforeEach
+        void awaitingDate() {
+            givenSession(State.AWAITING_DATE, SessionContext.empty().withDoctor(DR_A.id()), Duration.ZERO);
+        }
+
+        private SlotWindow givenWindowOn(LocalDate date) {
+            SlotWindow w = window(DR_A, date, 5, 0);
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), date)).thenReturn(List.of(w));
+            return w;
+        }
+
+        @Test
+        void doctorStepShowsSevenDatesAndMenuRow() {
+            givenSession(State.AWAITING_DOCTOR, SessionContext.empty(), Duration.ZERO);
+
+            List<OutMsg> out = service.handle(CLINIC, reply("doc_" + DR_A.id()));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+            assertThat(body(out.get(0))).contains("type a date");
+        }
+
+        @Test
+        void listRowForLastBookableDayShowsWindows() {
+            LocalDate last = LocalDate.now(ZONE).plusDays(6);
+            SlotWindow w = givenWindowOn(last);
+
+            List<OutMsg> out = service.handle(CLINIC, reply(dateId(last)));
+
+            assertThat(optionIds(out.get(0))).containsExactly("win_" + w.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+            assertThat(savedContext().date()).isEqualTo(last.toString());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"date_today", "date_tomorrow"})
+        void legacyTodayTomorrowButtonsStillWork(String id) {
+            LocalDate date = id.equals("date_today") ? LocalDate.now(ZONE) : tomorrow();
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), date)).thenReturn(List.of());
+
+            service.handle(CLINIC, reply(id));
+
+            verify(booking).findOpenWindows(CLINIC.id(), DR_A.id(), date);
+        }
+
+        @Test
+        void typedNumericDateShowsWindows() {
+            LocalDate date = LocalDate.now(ZONE).plusDays(3);
+            SlotWindow w = givenWindowOn(date);
+
+            List<OutMsg> out = service.handle(CLINIC, text(date.getDayOfMonth() + "/" + date.getMonthValue()));
+
+            assertThat(optionIds(out.get(0))).containsExactly("win_" + w.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void typedKalMeansTomorrow() {
+            SlotWindow w = givenWindowOn(tomorrow());
+
+            List<OutMsg> out = service.handle(CLINIC, text("Kal"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("win_" + w.id());
+        }
+
+        @Test
+        void typedDateBeyondSevenDaysIsRejected() {
+            LocalDate tooFar = LocalDate.now(ZONE).plusDays(7);
+
+            List<OutMsg> out = service.handle(CLINIC,
+                    text(tooFar.getDayOfMonth() + "/" + tooFar.getMonthValue() + "/" + tooFar.getYear()));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("can be booked from");
+            assertThat(optionIds(out.get(1))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            verify(booking, never()).findOpenWindows(any(), any(), any());
+        }
+
+        @Test
+        void staleRowForPastDateIsRejected() {
+            List<OutMsg> out = service.handle(CLINIC, reply(dateId(LocalDate.now(ZONE).minusDays(1))));
+
+            assertThat(body(out.get(0))).contains("can be booked from");
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"what are your fees?", "next week", "31/02", "abc"})
+        void unreadableTextRepromptsInsteadOfHandingOff(String message) {
+            List<OutMsg> out = service.handle(CLINIC, text(message));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("couldn't read that date");
+            assertThat(optionIds(out.get(1))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void receptionRequestStillHandsOffAtDateStep() {
+            service.handle(CLINIC, text("talk to reception"));
+
+            assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+            verify(handoff).requested(CLINIC, PHONE);
+        }
+
+        @Test
+        void unsupportedMediaStillHandsOffAtDateStep() {
+            service.handle(CLINIC, media("IMAGE"));
+
+            assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+        }
+    }
+
+    // ------------------------------------------------------------------ my appointments / cancel
+
+    @Nested
+    class MyAppointments {
+
+        private final AppointmentView appt = new AppointmentView(UUID.randomUUID(), "Dr A", tomorrow(),
+                LocalTime.of(10, 0), LocalTime.of(11, 0), 2, "Expected ~10:10 AM");
+
+        @Test
+        void noUpcomingAppointments() {
+            when(booking.upcomingForPatient(eq(CLINIC.id()), eq(PATIENT_ID), any())).thenReturn(List.of());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("myappts"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("book", "menu");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"my appointments", "meri appointment dikhao", "cancel"})
+        void keywordsListUpcomingAppointments(String message) {
+            when(booking.upcomingForPatient(eq(CLINIC.id()), eq(PATIENT_ID), any())).thenReturn(List.of(appt));
+
+            List<OutMsg> out = service.handle(CLINIC, text(message));
+
+            assertThat(optionIds(out.get(0))).containsExactly("appt_" + appt.id());
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void selectingAppointmentOffersCancel() {
+            when(booking.findActiveAppointment(CLINIC.id(), PATIENT_ID, appt.id())).thenReturn(Optional.of(appt));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("appt_" + appt.id()));
+
+            assertThat(optionIds(out.get(0))).containsExactly("cancelyes_" + appt.id(), "menu");
+        }
+
+        @Test
+        void selectingInactiveAppointmentShowsMenu() {
+            when(booking.findActiveAppointment(any(), any(), any())).thenReturn(Optional.empty());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("appt_" + appt.id()));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
+        }
+
+        @Test
+        void cancellingAppointment() {
+            when(booking.cancel(CLINIC.id(), PATIENT_ID, appt.id())).thenReturn(true);
+
+            List<OutMsg> out = service.handle(CLINIC, reply("cancelyes_" + appt.id()));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("cancelled");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+
+        @Test
+        void cancellingAlreadyInactiveAppointment() {
+            when(booking.cancel(any(), any(), any())).thenReturn(false);
+
+            List<OutMsg> out = service.handle(CLINIC, reply("cancelyes_not-a-uuid"));
+
+            assertThat(body(out.get(0))).contains("no longer active");
+            verify(booking, never()).cancel(any(), any(), any());
+        }
+    }
+}

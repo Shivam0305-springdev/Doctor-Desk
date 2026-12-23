@@ -24,5 +24,10 @@ spring:
 wa:
   verify-token: ${WA_VERIFY_TOKEN}
   app-secret: ${WA_APP_SECRET}
-  api-version: v25.0
-  business_phn_no_id: 1593663973819675
+  api-version: ${WA_API_VERSION:v25.0}
+  business_phn_no_id: ${WA_PHONE_NUMBER_ID}
+
+whatsapp:
+  api:
+    access-token: ${WA_ACCESS_TOKEN}
+    base-url: ${WA_GRAPH_API_BASE_URL:https://graph.facebook.com/v25.0}

@@ -17,8 +17,8 @@ Patients book appointments, get reminders and ask FAQs on WhatsApp. No app insta
 - [Configuration](#configuration)
 - [Webhook Security](#webhook-security)
 - [Testing Locally](#testing-locally)
-- [Data Model (planned)](#data-model-planned)
-- [Conversation Flow (planned)](#conversation-flow-planned)
+- [Data Model](#data-model)
+- [Conversation Flow](#conversation-flow)
 - [Roadmap](#roadmap)
 - [Design Decisions](#design-decisions)
 - [Compliance and Privacy](#compliance-and-privacy)
@@ -80,17 +80,20 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 
 | Component | Status |
 |---|---|
-| `GET /webhook` verification (`hub.mode`, `hub.verify_token`, `hub.challenge`) | Done |
-| `POST /webhook` endpoint | Done |
-| Signature verification (`X-Hub-Signature-256`) via filter and interceptor with cached request body | Done |
-| Raw payload logging to DB with parse status | Done |
-| Payload DTOs and extractor | In progress |
-| Dedup by message id | Planned |
-| Outgoing `WhatsAppService` (text, list, buttons, template) | Planned |
-| Conversation state machine | Planned |
-| Doctors, slots, appointments schema | Planned |
-| Google Sheet → DB doctor sync | Planned |
+| `GET /webhook` verification (`hub.mode`, `hub.verify_token`, `hub.challenge`) | Implemented |
+| `POST /webhook` endpoint | Implemented |
+| Signature verification (`X-Hub-Signature-256`) with a cached raw body | Implemented |
+| Raw payload audit logging | Implemented |
+| Payload DTOs and inbound normalization | Implemented |
+| Duplicate inbound message deduplication | Implemented |
+| Outgoing text and interactive messages | Implemented |
+| Conversation state machine | Implemented |
+| Doctors, slots, and appointments schema | Implemented |
+| Booking, cancellation, and atomic seat locking | Implemented |
+| Session timeout and receptionist handoff | Implemented |
+| Daily slot-window generator | Planned |
 | Reminder scheduler | Planned |
+| Google Sheet → DB doctor sync | Planned |
 | Multi-tenant and onboarding | Post-pilot |
 
 ---
@@ -141,6 +144,39 @@ ngrok http 8080
 
 ---
 
+## Project Structure
+
+```text
+src/main/java/com/shivam/doctordesk/
+├── DoctorDeskApplication.java
+├── common/                      Shared JSON, phone, and formatting helpers
+├── config/                      Async executor and MVC interceptor registration
+├── whatsapp/
+│   ├── inbound/                 Webhook controller, payload DTOs, normalization, async processor
+│   │   ├── security/            Raw-body caching filter and X-Hub-Signature-256 verification
+│   │   └── audit/               Raw callback audit log (JPA entity + repository)
+│   └── outbound/                Graph API client, message builders, idempotent sender
+├── conversation/                State machine, session context, reply copy, human handoff
+├── booking/                     Seat booking and queue-position logic
+├── infrastructure/
+│   └── persistence/             JDBC repositories (clinic, booking, session, message log)
+└── dev/                         Local-only test sender (loaded with the `dev` profile)
+```
+
+Request path: `whatsapp.inbound` → `conversation` → `booking` / `infrastructure.persistence` → `whatsapp.outbound`.
+
+Core database schema is managed by Flyway in `src/main/resources/db/migration`.
+
+### Dev profile
+
+`GET /send` (in `dev/`) sends a fixed test message through the Graph API. It is only registered when the `dev` profile is active:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
+```
+
+---
+
 ## Configuration
 
 All secrets come from environment variables. Never commit them.
@@ -157,12 +193,17 @@ All secrets come from environment variables. Never commit them.
 | `DB_PASSWORD` | PostgreSQL password (required) |
 
 ```yaml
-# application.yml
+# application.yaml
 wa:
   verify-token: ${WA_VERIFY_TOKEN}
   app-secret: ${WA_APP_SECRET}
-  access-token: ${WA_ACCESS_TOKEN}
-  phone-number-id: ${WA_PHONE_NUMBER_ID}
+  api-version: ${WA_API_VERSION:v25.0}
+  business_phn_no_id: ${WA_PHONE_NUMBER_ID}
+
+whatsapp:
+  api:
+    access-token: ${WA_ACCESS_TOKEN}
+    base-url: ${WA_GRAPH_API_BASE_URL:https://graph.facebook.com/v25.0}
 ```
 
 Environment variables are read at **startup**. Restart the app after changing any of them.
@@ -186,7 +227,17 @@ raw bytes
 - **Cached body:** a filter caches the body bytes up front so the interceptor can verify the signature and the controller can still read the body.
 - **Always 200 after a valid signature:** non-2xx makes Meta retry, so a bad payload would keep arriving. Parse errors go to the DB, not to Meta.
 - **Rejections are logged** with a reason (`MISSING_HEADER`, `BAD_FORMAT`, `MISMATCH`). The secret and full signatures are never logged.
-- **Tolerant reader:** DTOs ignore unknown fields (`@JsonIgnoreProperties(ignoreUnknown = true)`), and every field is treated as optional. Unknown message types fall back to a polite default reply.
+- **Tolerant reader:** DTOs ignore unknown fields (`@JsonIgnoreProperties(ignoreUnknown = true)`), and every field is treated as optional. Unknown message types are handed off to reception (`HUMAN_HANDOFF`).
+
+---
+
+## Automated Tests
+
+```bash
+./mvnw clean verify    # unit tests + JaCoCo gate (70% line / 80% branch)
+```
+
+Unit tests (`src/test/java`, `*UnitTests`) cover the conversation state machine, booking, webhook parsing/processing, outbound sending (Graph API stubbed with a local HTTP server) and webhook security. Repositories and the Graph API are mocked, so no database or network is needed. The Postgres repositories and the `dev` scaffold are not unit-tested.
 
 ---
 
@@ -225,36 +276,45 @@ Expected results:
 
 ---
 
-## Data Model (planned)
+## Data Model
 
-Every table carries `clinic_id` from day one, so multi-tenancy later is configuration, not a migration.
+The pilot schema is created by Flyway and uses `clinic_id` on clinic-scoped records.
 
 | Table | Purpose |
 |---|---|
-| `clinics` | Clinic profile, WhatsApp `phone_number_id`, settings |
-| `doctors` | Name, department, days, timings, slot duration, fees |
-| `slots` | Bookable time slots per doctor |
-| `patients` | Patient identity (phone) and consent |
-| `appointments` | Booking records, `UNIQUE(clinic_id, doctor_id, slot_time)` to prevent double booking |
-| `conversations` | Per-patient state (`state`, `context` JSON, `updated_at`) |
-| `webhook_events` | Raw payloads, `received_at`, `processed`, `error` |
+| `t_clinic_master` | Clinic profile and WhatsApp `phone_number_id` |
+| `t_doctor_master` | Doctor name, specialization, and clinic association |
+| `t_patient_master` | Patient identity and clinic association |
+| `t_slot_windows` | Bookable time windows and seat capacity |
+| `t_appointment_master` | Appointment records and queue position |
+| `t_chat_sessions` | Per-patient state and JSON context |
+| `t_incoming_payload_log` | Raw Meta callback audit data |
+| `t_inbound_messages` | Normalized inbound message and delivery deduplication |
+| `t_outbound_messages` | Outbound message traces and idempotency keys |
 
 ---
 
-## Conversation Flow (planned)
+## Conversation Flow
 
-A deterministic **state machine** drives booking. Options come from the DB and the patient taps buttons or lists. An LLM is limited to free-text understanding and FAQ.
+A deterministic **state machine** (`conversation.ConversationService`) drives booking. Options come from the DB and the patient taps buttons or lists.
 
 | State | Bot sends | Patient input | Next state |
 |---|---|---|---|
-| `MAIN_MENU` | Book / My appointments / Reception | `book` | `CHOOSE_DOCTOR` |
-| `CHOOSE_DOCTOR` | List of doctors | `doc_<id>` | `CHOOSE_DATE` |
-| `CHOOSE_DATE` | Today / Tomorrow / Other | `today` etc. | `CHOOSE_SLOT` |
-| `CHOOSE_SLOT` | List of free slots | `slot_<ts>` | `CONFIRM` |
-| `CONFIRM` | Summary + Confirm / Change | `confirm` | `DONE` |
-| any | | "menu" / "cancel" | `MAIN_MENU` |
+| `IDLE` | Book / My appointments / Reception | `book` | `AWAITING_DOCTOR` (skipped if only one doctor) |
+| `AWAITING_DOCTOR` | List of doctors | `doc_<id>` | `AWAITING_DATE` |
+| `AWAITING_DATE` | List: Today, Tomorrow and the next 5 days, or type a date (`25/12`, `25 Dec`, `kal`, …) | `date_<yyyy-MM-dd>` or typed text | `AWAITING_WINDOW` |
+| `AWAITING_WINDOW` | List of open time windows | `win_<id>` | `AWAITING_CONFIRM` |
+| `AWAITING_CONFIRM` | Summary + Confirm / Change | `confirm_yes` | `BOOKED_EXPECTED` |
+| any | | "menu", "hi", … | `IDLE` |
+| any | | "reception" or **anything outside the template flow** | `HUMAN_HANDOFF` |
 
-Rules: every step has a way back to the menu, a state timeout, handling for stale buttons, and a fallback menu when input is not understood. Emergency keywords go straight to "call the clinic or emergency services".
+Rules:
+- Unrecognised free text and unsupported media (image, voice, location, …) are handed to a human (`HUMAN_HANDOFF`). The bot stays silent until the patient types "menu" or the 12-hour handoff timeout expires.
+- **Exception, date step:** typed text is read as a date (day first; a missing year means the next occurrence). Unreadable text or a date outside today + 6 days re-prompts with the date list instead of handing off. Media and "reception" still hand off.
+- Stale or invalid button taps re-prompt the current step.
+- Booking steps reset after 30 minutes of inactivity.
+- Emergency keywords always get the "call emergency services" reply.
+- An LLM fallback is planned for out-of-flow input; it will replace the human handoff at `ConversationService.toHuman`.
 
 **WhatsApp limits to design around:** a list holds at most 10 rows in total, reply buttons at most 3, and button titles are limited to 20 characters. Use the `id` of a tapped option for logic, not its title.
 
@@ -264,8 +324,8 @@ Rules: every step has a way back to the menu, a state timeout, handling for stal
 
 1. Webhook verification, signature check, raw log *(done)*
 2. DTOs and extractor, dedup by message id
-3. `WhatsAppService`: text → list → buttons → template
-4. Schema (Flyway) and the Google Form / Sheet → DB doctor sync
+3. Expand `WhatsAppClient` support for additional templates and delivery-state handling
+4. Google Form / Sheet → DB doctor sync
 5. State machine and booking flow
 6. Reminder scheduler and receptionist handoff
 7. Pilot with one clinic (dedicated number, approved templates, business verification)
