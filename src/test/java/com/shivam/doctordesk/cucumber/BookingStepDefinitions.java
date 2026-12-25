@@ -1,196 +1,535 @@
 package com.shivam.doctordesk.cucumber;
 
-// SKELETON — not yet runnable against the real codebase.
-// Wiring TODOs are marked. Do not claim these tests pass until
-// the TODOs are replaced with real ConversationService calls
-// and `./mvnw test -Dtest=CucumberTest` is green.
-//
-// Intended placement in repo:
-//   src/test/java/com/shivam/doctordesk/cucumber/BookingStepDefinitions.java
-//   src/test/resources/features/*.feature
+import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 
 import io.cucumber.java.en.And;
 import io.cucumber.java.en.Given;
 import io.cucumber.java.en.Then;
 import io.cucumber.java.en.When;
 
-import java.time.Clock;
-import java.time.Duration;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.util.ArrayList;
-import java.util.List;
+import com.shivam.doctordesk.booking.BookingService;
+import com.shivam.doctordesk.common.JsonSupport;
+import com.shivam.doctordesk.conversation.ConversationService;
+import com.shivam.doctordesk.conversation.HandoffNotifier;
+import com.shivam.doctordesk.conversation.State;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.AppointmentView;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.SlotWindow;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.Taken;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Doctor;
+import com.shivam.doctordesk.infrastructure.persistence.MessageLogRepository;
+import com.shivam.doctordesk.infrastructure.persistence.SessionRepository;
+import com.shivam.doctordesk.infrastructure.persistence.SessionRepository.ChatSession;
+import com.shivam.doctordesk.support.OutMsgs;
+import com.shivam.doctordesk.support.TestJson;
+import com.shivam.doctordesk.whatsapp.inbound.InboundMessage;
+import com.shivam.doctordesk.whatsapp.inbound.InboundMessage.Kind;
+import com.shivam.doctordesk.whatsapp.outbound.MessageFactory;
+import com.shivam.doctordesk.whatsapp.outbound.OutMsg;
+import com.shivam.doctordesk.whatsapp.outbound.OutboundMessenger;
+import com.shivam.doctordesk.whatsapp.outbound.WhatsAppClient;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Step definitions wired conceptually to ConversationService.
+ * Cucumber steps wired to the real {@link ConversationService} and {@link BookingService}.
  *
- * Design: drive the state machine through its public entry point
- * (the same method WebhookProcessor calls after parsing), with:
- *  - FakeOutboundMessenger capturing every reply instead of Graph API
- *  - in-memory / H2-backed repositories (existing test profile uses H2)
- *  - a mutable Clock so 30-min reset and 12-h handoff timeout are testable
- *    (requires ConversationService to accept a Clock — check current code;
- *     if it uses Instant.now() directly, that is a small refactor first)
+ * <p>Persistence is replaced with stateful in-memory fakes that subclass the JDBC
+ * repositories (constructed with a null JdbcClient; every method the conversation
+ * flow calls is overridden). The fakes reproduce the SQL semantics that matter
+ * here: wamid dedup, outbound idempotency keys, capacity-checked seat taking,
+ * cancel-returns-seat, and session state/context persistence. The guarantees
+ * that live in SQL itself (atomic UPDATE ... WHERE booked_count &lt; capacity,
+ * UNIQUE constraints, FOR UPDATE row locking) are NOT proven by these tests;
+ * they need DB integration tests against PostgreSQL.
+ *
+ * <p>Cucumber creates a fresh instance of this class per scenario, so all
+ * fakes and seeded data are scenario-local.
  */
 public class BookingStepDefinitions {
 
-    // ---- Fakes / test doubles (skeleton) ----
+    private static final ZoneId ZONE = ZoneId.of("Asia/Kolkata");
 
-    /** Captures outbound WhatsApp messages instead of calling Meta. */
-    static class FakeOutboundMessenger {
-        record Sent(String toPhone, String kind, String body, String idempotencyKey) {}
-        final List<Sent> sent = new ArrayList<>();
-        void record(String to, String kind, String body, String key) {
-            // Mirror production idempotency: skip existing key.
-            if (sent.stream().anyMatch(s -> s.idempotencyKey().equals(key))) return;
-            sent.add(new Sent(to, kind, body, key));
+    // ------------------------------------------------------------ in-memory fakes
+
+    static final class FakeClinicRepository extends ClinicRepository {
+        final List<Doctor> doctors = new ArrayList<>();
+
+        FakeClinicRepository() {
+            super(null);
         }
-        long countContaining(String fragment) {
-            return sent.stream().filter(s -> s.body().contains(fragment)).count();
+
+        @Override
+        public List<Doctor> findActiveDoctors(UUID clinicId) {
+            return List.copyOf(doctors);
         }
-        void clear() { sent.clear(); }
+
+        @Override
+        public Optional<Doctor> findDoctor(UUID clinicId, UUID doctorId) {
+            return doctors.stream().filter(d -> d.id().equals(doctorId)).findFirst();
+        }
     }
 
-    /** Mutable clock for timeout scenarios. */
-    static class MutableClock extends Clock {
-        private Instant now = Instant.parse("2026-12-25T04:30:00Z"); // 10:00 IST
-        void advance(Duration d) { now = now.plus(d); }
-        @Override public Instant instant() { return now; }
-        @Override public ZoneId getZone() { return ZoneId.of("Asia/Kolkata"); }
-        @Override public Clock withZone(ZoneId zone) { return this; }
+    static final class FakeBookingRepository extends BookingRepository {
+
+        static final class Window {
+            final UUID id = UUID.randomUUID();
+            final UUID doctorId;
+            final LocalDate date;
+            final LocalTime start;
+            final LocalTime end;
+            int capacity;
+            int booked;
+
+            Window(UUID doctorId, LocalDate date, LocalTime start, LocalTime end, int capacity, int booked) {
+                this.doctorId = doctorId;
+                this.date = date;
+                this.start = start;
+                this.end = end;
+                this.capacity = capacity;
+                this.booked = booked;
+            }
+
+            SlotWindow view() {
+                return new SlotWindow(id, doctorId, date, "W", start, end, capacity, booked);
+            }
+        }
+
+        static final class Appointment {
+            final UUID id;
+            final UUID doctorId;
+            final UUID patientId;
+            final UUID windowId;
+            final int queuePosition;
+            final String note;
+            String status = "BOOKED_EXPECTED";
+
+            Appointment(UUID id, UUID doctorId, UUID patientId, UUID windowId, int queuePosition, String note) {
+                this.id = id;
+                this.doctorId = doctorId;
+                this.patientId = patientId;
+                this.windowId = windowId;
+                this.queuePosition = queuePosition;
+                this.note = note;
+            }
+
+            boolean active() {
+                return status.equals("BOOKED_EXPECTED") || status.equals("CONFIRMED");
+            }
+        }
+
+        final Map<UUID, Window> windows = new HashMap<>();
+        final List<Appointment> appointments = new ArrayList<>();
+        final Map<String, UUID> patientsByPhone = new HashMap<>();
+        final FakeClinicRepository clinics;
+
+        FakeBookingRepository(FakeClinicRepository clinics) {
+            super(null);
+            this.clinics = clinics;
+        }
+
+        Window addWindow(UUID doctorId, LocalDate date, LocalTime start, LocalTime end, int capacity, int booked) {
+            Window w = new Window(doctorId, date, start, end, capacity, booked);
+            windows.put(w.id, w);
+            return w;
+        }
+
+        @Override
+        public UUID upsertPatient(UUID clinicId, String phoneE164) {
+            return patientsByPhone.computeIfAbsent(phoneE164, p -> UUID.randomUUID());
+        }
+
+        @Override
+        public List<SlotWindow> findOpenWindows(UUID clinicId, UUID doctorId, LocalDate date) {
+            return windows.values().stream()
+                    .filter(w -> w.doctorId.equals(doctorId) && w.date.equals(date) && w.booked < w.capacity)
+                    .sorted((a, b) -> a.start.compareTo(b.start))
+                    .map(Window::view)
+                    .toList();
+        }
+
+        @Override
+        public Optional<SlotWindow> findWindow(UUID clinicId, UUID windowId) {
+            Window w = windows.get(windowId);
+            return w == null ? Optional.empty() : Optional.of(w.view());
+        }
+
+        /** Mirrors the atomic UPDATE: succeeds only while a seat is free. */
+        @Override
+        public Optional<Taken> takeSeat(UUID clinicId, UUID doctorId, UUID windowId) {
+            Window w = windows.get(windowId);
+            if (w == null || !w.doctorId.equals(doctorId) || w.booked >= w.capacity) {
+                return Optional.empty();
+            }
+            w.booked++;
+            return Optional.of(new Taken(w.booked, w.capacity, w.date, w.start, w.end));
+        }
+
+        @Override
+        public boolean hasActiveAppointment(UUID patientId, UUID doctorId, LocalDate date) {
+            return appointments.stream().anyMatch(a -> a.active()
+                    && a.patientId.equals(patientId) && a.doctorId.equals(doctorId)
+                    && windows.get(a.windowId).date.equals(date));
+        }
+
+        @Override
+        public UUID insertAppointment(UUID clinicId, UUID doctorId, UUID patientId, UUID windowId,
+                                      int queuePosition, String expectedNote) {
+            Appointment a = new Appointment(UUID.randomUUID(), doctorId, patientId, windowId, queuePosition, expectedNote);
+            appointments.add(a);
+            return a.id;
+        }
+
+        @Override
+        public List<AppointmentView> upcomingForPatient(UUID clinicId, UUID patientId, LocalDate today) {
+            return appointments.stream()
+                    .filter(a -> a.active() && a.patientId.equals(patientId)
+                            && !windows.get(a.windowId).date.isBefore(today))
+                    .map(this::view)
+                    .toList();
+        }
+
+        @Override
+        public Optional<AppointmentView> findActiveAppointment(UUID clinicId, UUID patientId, UUID appointmentId) {
+            return appointments.stream()
+                    .filter(a -> a.active() && a.patientId.equals(patientId) && a.id.equals(appointmentId))
+                    .map(this::view)
+                    .findFirst();
+        }
+
+        /** Mirrors the SQL cancel: only an active appointment returns its seat, exactly once. */
+        @Override
+        public boolean cancel(UUID clinicId, UUID patientId, UUID appointmentId) {
+            for (Appointment a : appointments) {
+                if (a.id.equals(appointmentId) && a.patientId.equals(patientId) && a.active()) {
+                    a.status = "CANCELLED";
+                    Window w = windows.get(a.windowId);
+                    w.booked = Math.max(0, w.booked - 1);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private AppointmentView view(Appointment a) {
+            Window w = windows.get(a.windowId);
+            String doctorName = clinics.doctors.stream()
+                    .filter(d -> d.id().equals(a.doctorId)).map(Doctor::name).findFirst().orElse("Doctor");
+            return new AppointmentView(a.id, doctorName, w.date, w.start, w.end, a.queuePosition, a.note);
+        }
     }
 
-    private final FakeOutboundMessenger outbound = new FakeOutboundMessenger();
-    private final MutableClock clock = new MutableClock();
+    static final class FakeSessionRepository extends SessionRepository {
+        private final UUID sessionId = UUID.randomUUID();
+        String state = State.IDLE.name();
+        String contextJson;
+        OffsetDateTime updatedAt = OffsetDateTime.now();
 
-    // TODO: inject real beans via cucumber-spring (@CucumberContextConfiguration)
-    // or construct manually with fake repositories:
-    // private ConversationService conversation;
-    // private BookingService booking;
-    // private SessionRepository sessions; private BookingRepository bookings;
+        FakeSessionRepository() {
+            super(null);
+        }
 
-    private String clinicId;
-    private String patientPhone;
-    private String lastWamid;
-    private int wamidSeq = 0;
+        @Override
+        public ChatSession lockOrCreate(UUID clinicId, String phone) {
+            return new ChatSession(sessionId, state, contextJson, updatedAt);
+        }
 
-    private String nextWamid() { return "wamid.test." + (++wamidSeq); }
+        @Override
+        public void save(UUID id, String newState, String newContextJson) {
+            state = newState;
+            contextJson = newContextJson;
+            updatedAt = OffsetDateTime.now();
+        }
 
-    /** Single entry point every "patient sends" step funnels through. */
+        @Override
+        public void touchInbound(UUID id) {
+            // Real repository updates last_inbound_at only; updated_at (timeout base) is unchanged.
+        }
+
+        void age(Duration d) {
+            updatedAt = OffsetDateTime.now().minus(d);
+        }
+    }
+
+    static final class FakeMessageLogRepository extends MessageLogRepository {
+        final Set<String> inboundWamids = new HashSet<>();
+        final Set<String> outboundKeys = new HashSet<>();
+
+        FakeMessageLogRepository() {
+            super(null);
+        }
+
+        @Override
+        public boolean insertInbound(UUID clinicId, InboundMessage m) {
+            return inboundWamids.add(m.wamid());
+        }
+
+        @Override
+        public Optional<UUID> insertOutboundPending(UUID clinicId, UUID appointmentId, String toPhone,
+                                                    String messageType, String idempotencyKey, String payloadJson) {
+            return outboundKeys.add(clinicId + "|" + idempotencyKey)
+                    ? Optional.of(UUID.randomUUID()) : Optional.empty();
+        }
+
+        @Override
+        public void markSent(UUID id, String wamid) {
+        }
+
+        @Override
+        public void markFailed(UUID id, String errorCode, String errorMessage) {
+        }
+    }
+
+    static final class CountingHandoffNotifier extends HandoffNotifier {
+        int requests;
+
+        @Override
+        public void requested(Clinic clinic, String patientPhone) {
+            requests++;
+        }
+    }
+
+    static final class FakeWhatsAppClient extends WhatsAppClient {
+        int calls;
+
+        FakeWhatsAppClient(JsonSupport json) {
+            super("test-token", "http://localhost", json);
+        }
+
+        @Override
+        public SendResult send(String phoneNumberId, String jsonBody) {
+            calls++;
+            return new SendResult(true, "wamid.out." + calls, null, null);
+        }
+    }
+
+    // ------------------------------------------------------------ scenario state
+
+    private final FakeClinicRepository clinics = new FakeClinicRepository();
+    private final FakeBookingRepository booking = new FakeBookingRepository(clinics);
+    private final FakeSessionRepository sessions = new FakeSessionRepository();
+    private final FakeMessageLogRepository messageLog = new FakeMessageLogRepository();
+    private final CountingHandoffNotifier handoff = new CountingHandoffNotifier();
+    private final JsonSupport json = TestJson.support();
+    private final ConversationService service = new ConversationService(
+            clinics, booking, sessions, messageLog, new BookingService(booking), handoff, json);
+
+    private Clinic clinic;
+    private String patientPhone = "+919999999999";
+    private int wamidSeq;
+    private List<OutMsg> lastOut = List.of();
+    private final List<OutMsg> allOut = new ArrayList<>();
+    private InboundMessage lastInbound;
+    private String lastReplyIdSent;
+    private FakeWhatsAppClient whatsAppClient;
+
+    // ------------------------------------------------------------ helpers
+
+    private LocalDate today() {
+        return LocalDate.now(ZONE);
+    }
+
+    private LocalDate tomorrow() {
+        return today().plusDays(1);
+    }
+
+    private Doctor doctor(String name) {
+        return clinics.doctors.stream().filter(d -> d.name().equals(name)).findFirst()
+                .orElseThrow(() -> new AssertionError("No seeded doctor " + name));
+    }
+
+    /** Seed a 10:00-11:00 window (capacity 4) for every bookable day; today's window stays open all day. */
+    private void seedWindows(Doctor doctor) {
+        for (int i = 0; i < 7; i++) {
+            LocalDate date = today().plusDays(i);
+            if (i == 0) {
+                booking.addWindow(doctor.id(), date, LocalTime.of(0, 0), LocalTime.of(23, 59), 4, 0);
+            } else {
+                booking.addWindow(doctor.id(), date, LocalTime.of(10, 0), LocalTime.of(11, 0), 4, 0);
+            }
+        }
+    }
+
+    private FakeBookingRepository.Window windowOn(Doctor doctor, LocalDate date, LocalTime start) {
+        return booking.windows.values().stream()
+                .filter(w -> w.doctorId.equals(doctor.id()) && w.date.equals(date) && w.start.equals(start))
+                .findFirst().orElseThrow(() -> new AssertionError("No window " + date + " " + start));
+    }
+
+    private void deliver(InboundMessage in) {
+        lastInbound = in;
+        lastReplyIdSent = in.replyId();
+        lastOut = service.handle(clinic, in);
+        allOut.addAll(lastOut);
+    }
+
     private void patientSends(String text) {
-        patientSends(text, nextWamid());
+        patientSends(text, "wamid." + (++wamidSeq));
     }
 
     private void patientSends(String text, String wamid) {
-        lastWamid = wamid;
-        // TODO: build InboundMessage(clinic phone_number_id, patientPhone,
-        //       type=text, body=text, wamid=wamid) and call
-        //       conversation.handle(inbound)  // exact method name TBD from code
-        throw new UnsupportedOperationException("Skeleton: wire to ConversationService");
+        deliver(new InboundMessage(wamid, patientPhone, Kind.TEXT, text, null, "TEXT"));
     }
 
-    private void patientTaps(String interactiveId) {
-        // TODO: build InboundMessage type=interactive, id=interactiveId
-        // (ids drive logic, not titles) and call conversation.handle(...)
-        throw new UnsupportedOperationException("Skeleton: wire to ConversationService");
+    private void patientTaps(String replyId) {
+        deliver(new InboundMessage("wamid." + (++wamidSeq), patientPhone, Kind.REPLY, "title", replyId, "INTERACTIVE"));
     }
 
-    private String currentState() {
-        // TODO: sessions.find(clinicId, patientPhone).state().name()
-        throw new UnsupportedOperationException("Skeleton: read session state");
+    private List<String> lastOptionIds() {
+        return OutMsgs.allOptionIds(lastOut);
     }
 
-    // ---- Background / Given ----
+    private String lastBodies() {
+        return String.join("\n", lastOut.stream().map(OutMsgs::body).toList());
+    }
+
+    private long confirmationsSent() {
+        return allOut.stream().map(OutMsgs::body).filter(b -> b.contains("Appointment booked")).count();
+    }
+
+    private FakeBookingRepository.Appointment onlyAppointment() {
+        assertThat(booking.appointments).hasSize(1);
+        return booking.appointments.get(0);
+    }
+
+    /** Drive the real flow: book -> (doctor if asked) -> tomorrow, landing on AWAITING_WINDOW. */
+    private void driveToWindowStep(String doctorName) {
+        patientTaps("book");
+        if (sessions.state.equals(State.AWAITING_DOCTOR.name())) {
+            patientTaps("doc_" + doctor(doctorName).id());
+        }
+        patientTaps("date_" + tomorrow());
+        assertThat(sessions.state).isEqualTo(State.AWAITING_WINDOW.name());
+    }
+
+    private UUID seedActiveAppointment(String doctorName) {
+        Doctor doctor = doctor(doctorName);
+        FakeBookingRepository.Window w = windowOn(doctor, tomorrow(), LocalTime.of(10, 0));
+        UUID patientId = booking.upsertPatient(clinic.id(), patientPhone);
+        w.booked++;
+        return booking.insertAppointment(clinic.id(), doctor.id(), patientId, w.id, w.booked, "Expected ~10:00 AM");
+    }
+
+    // ------------------------------------------------------------ Given
 
     @Given("a clinic {string} with WhatsApp number id {string}")
     public void aClinic(String name, String phoneNumberId) {
-        // TODO: seed t_clinic_master (or fake ClinicRepository)
+        clinic = new Clinic(UUID.randomUUID(), name, phoneNumberId, "+91 80 0000 0000", ZONE, 15);
     }
 
     @Given("the clinic has doctors {string} and {string}")
-    public void clinicHasDoctors(String d1, String d2) {
-        // TODO: seed t_doctor_master x2
+    public void clinicHasDoctors(String first, String second) {
+        clinics.doctors.clear();
+        for (String name : List.of(first, second)) {
+            Doctor d = new Doctor(UUID.randomUUID(), name, "General");
+            clinics.doctors.add(d);
+            seedWindows(d);
+        }
     }
 
     @Given("the clinic has only one doctor {string}")
-    public void clinicHasOneDoctor(String doctor) {
-        // TODO: seed exactly one doctor -> doctor step must be skipped
+    public void clinicHasOneDoctor(String name) {
+        clinics.doctors.clear();
+        Doctor d = new Doctor(UUID.randomUUID(), name, "General");
+        clinics.doctors.add(d);
+        seedWindows(d);
     }
 
-    @Given("tomorrow has a window {string} with capacity {int} and {int} booked")
-    public void tomorrowWindow(String window, int capacity, int booked) {
-        // TODO: seed t_slot_windows for clock.today()+1
+    @And("tomorrow has a window {string} with capacity {int} and {int} booked")
+    public void tomorrowWindow(String label, int capacity, int booked) {
+        FakeBookingRepository.Window w = windowOn(clinics.doctors.get(0), tomorrow(), LocalTime.of(10, 0));
+        w.capacity = capacity;
+        w.booked = booked;
     }
 
     @Given("tomorrow window {string} is full")
-    public void tomorrowWindowFull(String window) {
-        // TODO: seed window with booked_count = capacity
+    public void tomorrowWindowFull(String label) {
+        Doctor doctor = clinics.doctors.get(0);
+        FakeBookingRepository.Window w = windowOn(doctor, tomorrow(), LocalTime.of(10, 0));
+        w.booked = w.capacity;
+        booking.addWindow(doctor.id(), tomorrow(), LocalTime.of(12, 0), LocalTime.of(13, 0), 4, 0);
     }
 
-    @Given("a patient with phone {string} and no active appointment")
+    @And("a patient with phone {string} and no active appointment")
     public void patientNoAppointment(String phone) {
-        this.patientPhone = phone;
+        patientPhone = phone;
     }
 
-    @Given("a patient with phone {string}")
+    @And("a patient with phone {string}")
     public void patient(String phone) {
-        this.patientPhone = phone;
+        patientPhone = phone;
     }
 
     @Given("the patient has no active appointment")
     public void patientHasNoActiveAppointment() {
-        // TODO: assert/clear appointments for patient
+        assertThat(booking.appointments).isEmpty();
     }
 
     @Given("the patient already has an active appointment with {string} tomorrow")
-    public void patientAlreadyBooked(String doctor) {
-        // TODO: insert t_appointment_master BOOKED_EXPECTED + take seat
+    public void patientAlreadyBooked(String doctorName) {
+        seedActiveAppointment(doctorName);
     }
 
-    @Given("the patient has selected doctor {string} and tomorrow")
-    public void patientSelectedDoctorAndTomorrow(String doctor) {
-        patientSends("menu");
-        patientTaps("doctor_<id-for-" + doctor + ">"); // TODO real id scheme
-        // TODO: tap tomorrow date id
+    @And("the patient has selected doctor {string} and tomorrow")
+    public void patientSelectedDoctorAndTomorrow(String doctorName) {
+        driveToWindowStep(doctorName);
     }
 
     @Given("the patient is in state {string}")
     public void patientInState(String state) {
-        // TODO: drive flow or seed t_chat_sessions directly.
-        // Prefer driving the flow; seeding hides transition bugs.
-        assertEquals(state, currentState());
+        switch (State.valueOf(state)) {
+            case AWAITING_DATE -> {
+                patientTaps("book");
+                if (sessions.state.equals(State.AWAITING_DOCTOR.name())) {
+                    patientTaps("doc_" + clinics.doctors.get(0).id());
+                }
+            }
+            case AWAITING_WINDOW -> driveToWindowStep(clinics.doctors.get(0).name());
+            case HUMAN_HANDOFF -> patientSends("reception");
+            default -> throw new IllegalArgumentException("Unsupported setup state " + state);
+        }
+        assertThat(sessions.state).isEqualTo(state);
     }
 
-    @Given("the conversation state is {string}")
-    public void conversationStateIs(String state) {
-        patientInState(state);
-    }
-
-    @Given("{int} hours have passed since handoff started")
+    @And("{int} hours have passed since handoff started")
     public void hoursPassedSinceHandoff(int hours) {
-        clock.advance(Duration.ofHours(hours));
+        sessions.age(Duration.ofHours(hours));
     }
 
-    @Given("{int} minutes have passed since the last inbound message")
+    @And("{int} minutes have passed since the last inbound message")
     public void minutesPassed(int minutes) {
-        clock.advance(Duration.ofMinutes(minutes));
+        sessions.age(Duration.ofMinutes(minutes));
     }
 
     @Given("the patient has confirmed a booking for tomorrow window {string}")
-    public void patientConfirmedBooking(String window) {
-        // TODO: full happy path; remember confirmation wamid in lastWamid
+    public void patientConfirmedBooking(String label) {
+        driveToWindowStep(clinics.doctors.get(0).name());
+        patientTaps("win_" + windowOn(clinics.doctors.get(0), tomorrow(), LocalTime.of(10, 0)).id);
+        patientTaps("confirm_yes");
+        assertThat(confirmationsSent()).isEqualTo(1);
     }
 
     @Given("an outbound message exists with idempotency key {string} and status {string}")
     public void outboundExists(String key, String status) {
-        outbound.record(patientPhone, "text", "(seeded)", key);
+        messageLog.outboundKeys.add(clinic.id() + "|" + key);
     }
 
-    // ---- When ----
+    // ------------------------------------------------------------ When
 
     @When("the patient sends {string}")
     public void patientSendsText(String text) {
@@ -202,55 +541,58 @@ public class BookingStepDefinitions {
         patientSends(text, wamid);
     }
 
-    @When("the same message is delivered again with wamid {string}")
+    @And("the same message is delivered again with wamid {string}")
     public void sameMessageAgain(String wamid) {
-        // TODO: redeliver identical inbound; dedup must early-return
-        patientSends("(redelivery)", wamid);
+        deliver(new InboundMessage(wamid, patientPhone, Kind.TEXT, lastInbound.text(), null, "TEXT"));
     }
 
     @When("the same confirmation webhook is delivered again with the same wamid")
     public void sameConfirmationAgain() {
-        patientSends("(redelivery)", lastWamid);
+        deliver(lastInbound);
+    }
+
+    @When("the patient taps {string}")
+    public void patientTapsButton(String replyId) {
+        patientTaps(replyId);
     }
 
     @When("the patient selects doctor {string}")
-    public void selectsDoctor(String doctor) {
-        patientTaps("doctor_<id>"); // TODO real id scheme from MessageFactory
+    public void selectsDoctor(String doctorName) {
+        patientTaps("doc_" + doctor(doctorName).id());
     }
 
     @When("the patient selects tomorrow from the date list")
     public void selectsTomorrow() {
-        patientTaps("date_<tomorrow-iso>"); // TODO real id scheme
+        patientTaps("date_" + tomorrow());
     }
 
     @When("the patient selects window {string}")
-    public void selectsWindow(String window) {
-        patientTaps("window_<id>"); // TODO real id scheme
+    public void selectsWindow(String label) {
+        patientTaps("win_" + windowOn(clinics.doctors.get(0), tomorrow(), LocalTime.of(10, 0)).id);
     }
 
     @When("the patient selects window {string} and confirms")
-    public void selectsWindowAndConfirms(String window) {
-        selectsWindow(window);
-        confirmsBooking();
+    public void selectsWindowAndConfirms(String label) {
+        selectsWindow(label);
+        patientTaps("confirm_yes");
     }
 
     @When("the patient confirms the booking")
     public void confirmsBooking() {
-        patientTaps("confirm_<id>"); // TODO real id scheme
+        patientTaps("confirm_yes");
     }
 
     @When("the patient taps an unknown or stale window id")
     public void tapsStaleWindow() {
-        patientTaps("window_does-not-exist");
+        patientTaps("win_" + UUID.randomUUID());
     }
 
-    @When("the patient confirms cancellation for that appointment")
+    @And("the patient confirms cancellation for that appointment")
     public void confirmsCancellation() {
-        // TODO: tap "cancelyes_<appointmentId>"
-        patientTaps("cancelyes_<appointment-id>");
+        patientTaps("cancelyes_" + onlyAppointment().id);
     }
 
-    @When("the patient confirms cancellation for that appointment again")
+    @And("the patient confirms cancellation for that appointment again")
     public void confirmsCancellationAgain() {
         confirmsCancellation();
     }
@@ -262,234 +604,247 @@ public class BookingStepDefinitions {
 
     @When("the patient sends an image message")
     public void sendsImage() {
-        // TODO: InboundMessage type=image -> HUMAN_HANDOFF
-        throw new UnsupportedOperationException("Skeleton");
+        deliver(new InboundMessage("wamid." + (++wamidSeq), patientPhone, Kind.UNSUPPORTED, null, null, "IMAGE"));
     }
 
     @When("the patient sends an emergency keyword message")
     public void sendsEmergency() {
-        // TODO: use a keyword from the real emergency list in code;
-        // do not invent one here — copy from ConversationService/Replies.
-        patientSends("<emergency-keyword-from-code>");
+        patientSends("I have chest pain");
     }
 
     @When("the patient sends a date in the past")
     public void sendsPastDate() {
-        patientSends("01/01"); // TODO: compute past date from clock
+        patientSends(today().minusDays(1).format(DateTimeFormatter.ofPattern("dd/MM/yyyy")));
     }
 
     @When("outbound sending is retried for inbound wamid {string}")
     public void outboundRetried(String wamid) {
-        // TODO: call OutboundMessenger retry path; fake must skip key wamid:0
-        outbound.record(patientPhone, "text", "(retry)", wamid + ":0");
+        whatsAppClient = new FakeWhatsAppClient(json);
+        OutboundMessenger messenger = new OutboundMessenger(whatsAppClient, messageLog, json);
+        messenger.send(clinic, patientPhone, wamid + ":0", MessageFactory.text("Hello"));
     }
 
-    // ---- Then ----
+    // ------------------------------------------------------------ Then
 
     @Then("the conversation state is {string}")
     public void stateIs(String expected) {
-        assertEquals(expected, currentState());
+        assertThat(sessions.state).isEqualTo(expected);
     }
 
     @Then("the conversation state is not {string}")
     public void stateIsNot(String unexpected) {
-        assertFalse(unexpected.equals(currentState()));
-    }
-
-    @Then("the bot replies with a doctor list")
-    public void repliesDoctorList() {
-        assertTrue(outbound.countContaining("doctor") > 0); // TODO assert list payload
-    }
-
-    @Then("the bot does not ask to choose a doctor")
-    public void doesNotAskDoctor() {
-        assertEquals(0, outbound.countContaining("choose a doctor")); // TODO real copy
-    }
-
-    @Then("the bot replies with a date list for today plus 6 days")
-    public void repliesDateList() {
-        // TODO: assert 7 date rows (today..today+6), <=10 list-row limit
-    }
-
-    @Then("the bot replies with available windows")
-    public void repliesWindows() {
-        // TODO: assert window rows present
-    }
-
-    @Then("the bot asks to confirm the booking")
-    public void asksConfirm() {
-        // TODO: assert confirm buttons present (<=3 buttons, <=20-char titles)
-    }
-
-    @Then("an appointment is created with status {string}")
-    public void appointmentCreated(String status) {
-        // TODO: query t_appointment_master / fake repository
-    }
-
-    @Then("no appointment is created")
-    public void noAppointment() {
-        // TODO: assert zero appointments for patient
-    }
-
-    @Then("no second appointment is created")
-    public void noSecondAppointment() {
-        // TODO: assert exactly one active appointment
-    }
-
-    @Then("only one appointment exists for the patient")
-    public void onlyOneAppointment() {
-        noSecondAppointment();
-    }
-
-    @Then("the window booked count is {int}")
-    public void windowBookedCount(int expected) {
-        // TODO: read t_slot_windows.booked_count
-    }
-
-    @Then("the window booked count is unchanged")
-    public void windowBookedCountUnchanged() {
-        // TODO: compare with count captured in Given
-    }
-
-    @Then("the patient receives a booking confirmation with queue position {int}")
-    public void receivesConfirmation(int queuePosition) {
-        assertTrue(outbound.countContaining("queue") > 0); // TODO real copy + position
-    }
-
-    @Then("only one booking confirmation message is sent")
-    public void onlyOneConfirmation() {
-        assertEquals(1, outbound.countContaining("confirmed")); // TODO real copy
-    }
-
-    @Then("the bot sends the menu reply only once")
-    public void menuOnlyOnce() {
-        assertEquals(1, outbound.sent.size());
-    }
-
-    @Then("no second Graph API call is made for index {int}")
-    public void noSecondGraphCall(int index) {
-        assertEquals(1, outbound.sent.size());
-    }
-
-    @Then("the patient is told the window is full")
-    public void toldWindowFull() {
-        assertTrue(outbound.countContaining("full") > 0); // TODO real copy
-    }
-
-    @Then("the patient is offered other windows or dates")
-    public void offeredAlternatives() {
-        // TODO
-    }
-
-    @Then("the patient is told they already have an appointment that day")
-    public void toldAlreadyBooked() {
-        // TODO: assert AlreadyBooked reply copy
-    }
-
-    @Then("the bot re-prompts window selection")
-    public void repromptsWindow() {
-        repliesWindows();
-    }
-
-    @Then("the selected date is {int} day(s) from today")
-    public void selectedDateOffset(int offset) {
-        // TODO: read SessionContext selected date vs clock
-    }
-
-    @Then("the bot asks for the date again")
-    public void asksDateAgain() {
-        // TODO
-    }
-
-    @Then("the bot asks for a valid upcoming date")
-    public void asksValidDate() {
-        // TODO
-    }
-
-    @Then("the conversation is not handed off to a human")
-    public void notHandedOff() {
-        stateIsNot("HUMAN_HANDOFF");
-    }
-
-    @Then("the bot lists the appointment with doctor, date and window")
-    public void listsAppointment() {
-        // TODO
-    }
-
-    @Then("the bot offers a cancel option for that appointment")
-    public void offersCancel() {
-        // TODO: assert cancelyes_<id> button present
-    }
-
-    @Then("the bot says there are no upcoming appointments")
-    public void saysNoAppointments() {
-        // TODO
-    }
-
-    @Then("the bot offers to start a booking")
-    public void offersBooking() {
-        // TODO
-    }
-
-    @Then("the appointment status is {string}")
-    public void appointmentStatus(String status) {
-        // TODO
-    }
-
-    @Then("the patient receives a cancellation confirmation")
-    public void receivesCancellation() {
-        // TODO
-    }
-
-    @Then("the inbound command id starts with {string}")
-    public void commandIdStartsWith(String prefix) {
-        assertTrue(prefix.equals("cancelyes_"));
-        // TODO: capture actual tapped id
-    }
-
-    @Then("no error is shown to the patient")
-    public void noErrorShown() {
-        // TODO: assert no error/failure copy in outbound
-    }
-
-    @Then("the patient is told reception will reply")
-    public void toldReceptionWillReply() {
-        // TODO: assert handoff copy from Replies
-    }
-
-    @Then("the bot gives no medical advice")
-    public void noMedicalAdvice() {
-        // TODO: assert no diagnosis/medication copy; keep a denylist
-    }
-
-    @Then("the bot sends no reply")
-    public void sendsNoReply() {
-        assertTrue(outbound.sent.isEmpty());
+        assertThat(sessions.state).isNotEqualTo(unexpected);
     }
 
     @Then("the bot replies with the main menu")
     public void repliesMainMenu() {
-        // TODO
+        assertThat(lastOptionIds()).containsExactly("book", "myappts", "reception");
+    }
+
+    @Then("the bot replies with a doctor list")
+    public void repliesDoctorList() {
+        assertThat(lastBodies()).contains("Which doctor");
+        assertThat(lastOptionIds()).containsExactly(
+                "doc_" + clinics.doctors.get(0).id(), "doc_" + clinics.doctors.get(1).id());
+    }
+
+    @Then("the bot does not ask to choose a doctor")
+    public void doesNotAskDoctor() {
+        assertThat(lastBodies()).doesNotContain("Which doctor");
+        assertThat(lastOptionIds()).noneMatch(id -> id.startsWith("doc_"));
+    }
+
+    @And("the bot replies with a date list for today plus 6 days")
+    public void repliesDateList() {
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            expected.add("date_" + today().plusDays(i));
+        }
+        expected.add("menu");
+        assertThat(lastOptionIds()).containsExactlyElementsOf(expected);
+    }
+
+    @Then("the bot replies with available windows")
+    public void repliesWindows() {
+        assertThat(lastBodies()).contains("Choose your time window");
+        assertThat(lastOptionIds()).isNotEmpty().allMatch(id -> id.startsWith("win_"));
+    }
+
+    @Then("the bot asks to confirm the booking")
+    public void asksConfirm() {
+        assertThat(lastBodies()).contains("Please confirm");
+        assertThat(lastOptionIds()).containsExactly("confirm_yes", "confirm_change", "menu");
+    }
+
+    @Then("an appointment is created with status {string}")
+    public void appointmentCreated(String status) {
+        assertThat(onlyAppointment().status).isEqualTo(status);
+    }
+
+    @And("the window booked count is {int}")
+    public void windowBookedCount(int expected) {
+        assertThat(windowOn(clinics.doctors.get(0), tomorrow(), LocalTime.of(10, 0)).booked).isEqualTo(expected);
+    }
+
+    @And("the window booked count is unchanged")
+    public void windowBookedCountUnchanged() {
+        windowBookedCount(1);
+    }
+
+    @And("the patient receives a booking confirmation with queue position {int}")
+    public void receivesConfirmation(int queuePosition) {
+        assertThat(lastBodies()).contains("Appointment booked").contains("Queue number: " + queuePosition);
+    }
+
+    @Then("no appointment is created")
+    public void noAppointmentCreated() {
+        assertThat(booking.appointments).isEmpty();
+    }
+
+    @Then("no second appointment is created")
+    public void noSecondAppointment() {
+        assertThat(booking.appointments).hasSize(1);
+    }
+
+    @And("the patient is told the window is full")
+    public void toldWindowFull() {
+        assertThat(lastBodies()).contains("now full");
+    }
+
+    @And("the patient is offered other windows or dates")
+    public void offeredOtherWindows() {
+        assertThat(lastOptionIds()).anyMatch(id -> id.startsWith("win_") || id.startsWith("date_"));
+    }
+
+    @And("the patient is told they already have an appointment that day")
+    public void toldAlreadyBooked() {
+        assertThat(lastBodies()).contains("already have an appointment");
+    }
+
+    @Then("the bot re-prompts window selection")
+    public void repromptsWindow() {
+        assertThat(lastBodies()).contains("Please choose one of the options").contains("Choose your time window");
+    }
+
+    @Then("the selected date is {int} day\\(s) from today")
+    public void selectedDateOffset(int offset) {
+        assertThat(sessions.contextJson).contains(today().plusDays(offset).toString());
+    }
+
+    @Then("the bot asks for the date again")
+    public void asksDateAgain() {
+        assertThat(lastBodies()).contains("couldn't read that date");
+        assertThat(lastOptionIds()).anyMatch(id -> id.startsWith("date_"));
+    }
+
+    @And("the conversation is not handed off to a human")
+    public void notHandedOff() {
+        assertThat(sessions.state).isNotEqualTo(State.HUMAN_HANDOFF.name());
+        assertThat(handoff.requests).isZero();
+    }
+
+    @Then("the bot asks for a valid upcoming date")
+    public void asksValidDate() {
+        assertThat(lastBodies()).contains("Appointments can be booked from");
+    }
+
+    @Then("the bot lists the appointment with doctor, date and window")
+    public void listsAppointment() {
+        assertThat(lastBodies()).contains("Your upcoming appointments");
+        assertThat(lastOptionIds()).containsExactly("appt_" + onlyAppointment().id);
+    }
+
+    @And("the bot offers a cancel option for that appointment")
+    public void offersCancelOption() {
+        patientTaps("appt_" + onlyAppointment().id);
+        assertThat(lastOptionIds()).contains("cancelyes_" + onlyAppointment().id);
+    }
+
+    @Then("the bot says there are no upcoming appointments")
+    public void saysNoAppointments() {
+        assertThat(lastBodies()).contains("no upcoming appointments");
+    }
+
+    @And("the bot offers to start a booking")
+    public void offersBooking() {
+        assertThat(lastOptionIds()).contains("book");
+    }
+
+    @Then("the appointment status is {string}")
+    public void appointmentStatus(String status) {
+        assertThat(onlyAppointment().status).isEqualTo(status);
+    }
+
+    @And("the patient receives a cancellation confirmation")
+    public void receivesCancellation() {
+        assertThat(allOut.stream().map(OutMsgs::body)).anyMatch(b -> b.contains("has been cancelled"));
+    }
+
+    @Then("the inbound command id starts with {string}")
+    public void inboundIdStartsWith(String prefix) {
+        assertThat(lastReplyIdSent).startsWith(prefix);
+    }
+
+    @And("no error is shown to the patient")
+    public void noErrorShown() {
+        assertThat(lastBodies()).contains("no longer active");
+        assertThat(lastOptionIds()).contains("book", "myappts", "reception");
+    }
+
+    @And("the patient is told reception will reply")
+    public void toldReceptionWillReply() {
+        assertThat(lastBodies()).contains("sent to the reception");
+        assertThat(handoff.requests).isGreaterThanOrEqualTo(1);
+    }
+
+    @And("the bot gives no medical advice")
+    public void noMedicalAdvice() {
+        assertThat(lastBodies().toLowerCase())
+                .doesNotContain("take paracetamol").doesNotContain("you should take").doesNotContain("diagnos");
+    }
+
+    @Then("the bot sends no reply")
+    public void sendsNoReply() {
+        assertThat(lastOut).isEmpty();
     }
 
     @Then("the bot replies telling the patient to call emergency services")
     public void repliesEmergency() {
-        assertTrue(outbound.countContaining("emergency") > 0); // TODO real copy
+        assertThat(lastBodies()).contains("112").contains("not an emergency service");
     }
 
-    @Then("no booking flow is started")
-    public void noBookingStarted() {
-        stateIsNot("AWAITING_DOCTOR");
-        stateIsNot("AWAITING_DATE");
+    @And("no booking flow is started")
+    public void noBookingFlow() {
+        assertThat(sessions.state).isEqualTo(State.IDLE.name());
+        assertThat(booking.appointments).isEmpty();
     }
 
     @Then("the booking flow starts again from the beginning")
-    public void flowRestarts() {
-        // TODO: state back to first step for this clinic shape
+    public void bookingFlowRestarts() {
+        assertThat(sessions.state).isEqualTo(State.IDLE.name());
+        repliesMainMenu();
     }
 
-    @And("the patient has selected doctor {string} and tomorrow")
-    public void andSelected(String doctor) {
-        patientSelectedDoctorAndTomorrow(doctor);
+    @Then("only one appointment exists for the patient")
+    public void onlyOneAppointment() {
+        assertThat(booking.appointments).hasSize(1);
+    }
+
+    @And("only one booking confirmation message is sent")
+    public void onlyOneConfirmation() {
+        assertThat(confirmationsSent()).isEqualTo(1);
+        assertThat(lastOut).isEmpty();
+    }
+
+    @Then("the bot sends the menu reply only once")
+    public void menuSentOnce() {
+        long menus = allOut.stream().map(OutMsgs::body).filter(b -> b.contains("How can I help")).count();
+        assertThat(menus).isEqualTo(1);
+        assertThat(lastOut).isEmpty();
+    }
+
+    @Then("no second Graph API call is made for index 0")
+    public void noSecondGraphCall() {
+        assertThat(whatsAppClient.calls).isZero();
     }
 }

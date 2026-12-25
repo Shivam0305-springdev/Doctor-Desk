@@ -31,6 +31,8 @@
         <maven.compiler.enablePreview>true</maven.compiler.enablePreview>
         <common-codec.version>1.23.0</common-codec.version>
         <spotless.version>3.12.0</spotless.version>
+        <!-- Cucumber is not managed by the Spring Boot parent; 8.1.0 targets JUnit 6.1.3, the version Boot 4.2.1 manages -->
+        <cucumber.version>8.1.0</cucumber.version>
     </properties>
     <dependencies>
         <dependency>
@@ -91,6 +93,24 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-validation-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.cucumber</groupId>
+            <artifactId>cucumber-java</artifactId>
+            <version>${cucumber.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.cucumber</groupId>
+            <artifactId>cucumber-junit-platform-engine</artifactId>
+            <version>${cucumber.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- Version managed by the JUnit BOM imported by the Spring Boot parent -->
+        <dependency>
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-suite</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

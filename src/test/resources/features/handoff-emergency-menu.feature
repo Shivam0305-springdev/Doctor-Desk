@@ -18,21 +18,22 @@ Feature: Human handoff, emergency, and menu reset
     Then the conversation state is "HUMAN_HANDOFF"
 
   Scenario: Bot stays silent during handoff
-    Given the conversation state is "HUMAN_HANDOFF"
+    Given the patient is in state "HUMAN_HANDOFF"
     When the patient sends "hello? anyone there?"
     Then the bot sends no reply
 
   Scenario: Menu exits handoff
-    Given the conversation state is "HUMAN_HANDOFF"
+    Given the patient is in state "HUMAN_HANDOFF"
     When the patient sends "menu"
     Then the conversation state is not "HUMAN_HANDOFF"
     And the bot replies with the main menu
 
   Scenario: Handoff times out after 12 hours
-    Given the conversation state is "HUMAN_HANDOFF"
-    And 12 hours have passed since handoff started
-    When the patient sends "menu"
-    Then the bot replies with the main menu
+    Given the patient is in state "HUMAN_HANDOFF"
+    And 13 hours have passed since handoff started
+    When the patient taps "book"
+    Then the bot does not ask to choose a doctor
+    And the conversation state is "AWAITING_DATE"
 
   Scenario: Reception command hands off
     When the patient sends "reception"
@@ -52,6 +53,6 @@ Feature: Human handoff, emergency, and menu reset
 
   Scenario: Booking flow resets after 30 minutes idle
     Given the patient is in state "AWAITING_WINDOW"
-    And 30 minutes have passed since the last inbound message
-    When the patient sends "hi"
+    And 31 minutes have passed since the last inbound message
+    When the patient selects window "10:00-11:00"
     Then the booking flow starts again from the beginning

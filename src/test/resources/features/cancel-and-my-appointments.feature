@@ -4,7 +4,7 @@ Feature: Cancel and my appointments
   Background:
     Given a clinic "Sunrise Clinic" with WhatsApp number id "phone-1"
     And the clinic has only one doctor "Dr. Rao"
-    And tomorrow has a window "10:00-11:00" with capacity 4 and 1 booked
+    And tomorrow has a window "10:00-11:00" with capacity 4 and 0 booked
     And a patient with phone "+919999999999"
 
   Scenario: My appointments lists active booking

@@ -11,6 +11,9 @@ Feature: WhatsApp appointment booking
 
   Scenario: Happy-path booking with multiple doctors
     When the patient sends "menu"
+    Then the bot replies with the main menu
+    And the conversation state is "IDLE"
+    When the patient taps "book"
     Then the bot replies with a doctor list
     And the conversation state is "AWAITING_DOCTOR"
     When the patient selects doctor "Dr. Rao"
@@ -30,7 +33,7 @@ Feature: WhatsApp appointment booking
 
   Scenario: Single-doctor clinic skips doctor selection
     Given the clinic has only one doctor "Dr. Rao"
-    When the patient sends "menu"
+    When the patient taps "book"
     Then the bot does not ask to choose a doctor
     And the bot replies with a date list for today plus 6 days
     And the conversation state is "AWAITING_DATE"
