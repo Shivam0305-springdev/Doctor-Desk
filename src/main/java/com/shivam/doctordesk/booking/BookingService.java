@@ -39,8 +39,8 @@ public class BookingService {
     @Transactional
     public Result book(UUID clinicId, UUID patientId, UUID doctorId, UUID windowId, String doctorName) {
         Optional<SlotWindow> window = booking.findWindow(clinicId, windowId);
-        if (window.isEmpty() || !window.get().doctorId().equals(doctorId)) {
-            return new Full(); // The window is no longer valid; treat it as unavailable
+        if (window.isEmpty() || !window.get().doctorId().equals(doctorId) || !window.get().acceptsBookings()) {
+            return new Full(); // The window is no longer valid/available; treat it as unavailable
         }
         if (booking.hasActiveAppointment(patientId, doctorId, window.get().date())) {
             return new AlreadyBooked();
