@@ -63,6 +63,61 @@ public final class MessageFactory {
         return new OutMsg("INTERACTIVE", Map.of("type", "interactive", "interactive", interactive), null);
     }
 
+    /**
+     * Approved template message (issue #23), for use outside the 24-hour customer-service
+     * window. {@code bodyParams} fill the template body's {@code {{1}}, {{2}}, ...}
+     * placeholders in order; {@code buttonPayloads} are the quick-reply payloads returned
+     * to the webhook when the patient taps each template button, in button order. The
+     * button labels themselves live in the Meta-approved template, not in this payload.
+     * Blank names, languages, parameters or payloads fail fast here instead of failing
+     * at Meta after the outbound row is written.
+     */
+    public static OutMsg template(String name, String language, List<String> bodyParams,
+                                  List<String> buttonPayloads) {
+        return template(name, language, bodyParams, buttonPayloads, null);
+    }
+
+    public static OutMsg template(String name, String language, List<String> bodyParams,
+                                  List<String> buttonPayloads, UUID appointmentId) {
+        requireText(name, "template name");
+        requireText(language, "template language");
+
+        List<Map<String, Object>> components = new ArrayList<>();
+        List<String> params = bodyParams == null ? List.of() : bodyParams;
+        if (!params.isEmpty()) {
+            List<Map<String, Object>> parameters = new ArrayList<>();
+            for (String param : params) {
+                requireText(param, "template body parameter");
+                parameters.add(Map.of("type", "text", "text", param));
+            }
+            components.add(Map.of("type", "body", "parameters", parameters));
+        }
+        List<String> payloads = buttonPayloads == null ? List.of() : buttonPayloads;
+        for (int i = 0; i < payloads.size(); i++) {
+            requireText(payloads.get(i), "template button payload");
+            Map<String, Object> button = new LinkedHashMap<>();
+            button.put("type", "button");
+            button.put("sub_type", "quick_reply");
+            button.put("index", String.valueOf(i));
+            button.put("parameters", List.of(Map.of("type", "payload", "payload", payloads.get(i))));
+            components.add(button);
+        }
+
+        Map<String, Object> template = new LinkedHashMap<>();
+        template.put("name", name.trim());
+        template.put("language", Map.of("code", language.trim()));
+        if (!components.isEmpty()) {
+            template.put("components", components);
+        }
+        return new OutMsg("TEMPLATE", Map.of("type", "template", "template", template), appointmentId);
+    }
+
+    private static void requireText(String value, String what) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(what + " must not be blank");
+        }
+    }
+
     static String cut(String s, int max) {
         if (s == null) {
             return "";

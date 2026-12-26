@@ -87,6 +87,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 | Payload DTOs and inbound normalization | Implemented |
 | Duplicate inbound message deduplication | Implemented |
 | Outgoing text and interactive messages | Implemented |
+| Outgoing Utility template messages (`doctor_unavailable_reschedule_v1`) | Implemented in code; Meta template approval pending (see `docs/WHATSAPP_TEMPLATES.md`) |
 | Conversation state machine | Implemented |
 | Doctors, slots, and appointments schema | Implemented |
 | Booking, cancellation, and atomic seat locking | Implemented |
@@ -192,6 +193,8 @@ All secrets come from environment variables. Never commit them.
 | `DB_USERNAME` | PostgreSQL username (default: `postgres`) |
 | `DB_PASSWORD` | PostgreSQL password (required) |
 | `ADMIN_API_KEY` | Shared key for the pilot admin API (`X-Admin-Api-Key` header); when unset the admin endpoints reject every request |
+| `WA_TEMPLATE_DOCTOR_UNAVAILABLE_NAME` | Approved doctor-unavailability Utility template name (default: `doctor_unavailable_reschedule_v1`) |
+| `WA_TEMPLATE_DOCTOR_UNAVAILABLE_LANGUAGE` | Approved template language code (default: `en`) |
 
 ```yaml
 # application.yaml
@@ -205,6 +208,10 @@ whatsapp:
   api:
     access-token: ${WA_ACCESS_TOKEN}
     base-url: ${WA_GRAPH_API_BASE_URL:https://graph.facebook.com/v25.0}
+  templates:
+    doctor-unavailable:
+      name: ${WA_TEMPLATE_DOCTOR_UNAVAILABLE_NAME:doctor_unavailable_reschedule_v1}
+      language: ${WA_TEMPLATE_DOCTOR_UNAVAILABLE_LANGUAGE:en}
 ```
 
 Environment variables are read at **startup**. Restart the app after changing any of them.
@@ -241,7 +248,27 @@ Errors are RFC 9457 `application/problem+json`: `400` invalid date/time
 range or body, `401` missing/wrong API key, `404` unknown clinic, doctor not
 in the clinic, or unknown unavailability id, `409` wrong state for the action
 (e.g. previewing after confirmation). Patient notification enqueue/dispatch
-is a separate step (issues #16/#23); a `CONFIRMED` record is what it consumes.
+is a separate step (issue #16); a `CONFIRMED` record is what it consumes.
+The template it will send is implemented (issue #23, below).
+
+### WhatsApp Utility template: doctor unavailable
+
+Patients whose appointment is affected by a doctor unavailability are
+notified with the approved Utility template `doctor_unavailable_reschedule_v1`
+(language `en`), because that message usually falls outside the 24-hour
+customer-service window. Its body carries only the clinic name, doctor name,
+appointment date and time window — never the internal unavailability reason,
+and no promotional content. Two quick-reply buttons, **Reschedule** and
+**Cancel appointment**, return per-appointment payloads
+(`resched_<appointmentId>` / `cancelyes_<appointmentId>`) on the webhook.
+
+The template must be created and **approved in Meta WhatsApp Manager**
+before any send can succeed; the exact category, body text, sample values
+and button order to create are documented in
+[`docs/WHATSAPP_TEMPLATES.md`](docs/WHATSAPP_TEMPLATES.md). Sends go through
+the same idempotent outbound path as other messages (`TEMPLATE` rows in
+`t_outbound_messages`); deciding when to notify each affected patient is the
+outbox/dispatch step of issue #16.
 
 ---
 

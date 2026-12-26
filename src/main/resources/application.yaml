@@ -31,6 +31,12 @@ whatsapp:
   api:
     access-token: ${WA_ACCESS_TOKEN}
     base-url: ${WA_GRAPH_API_BASE_URL:https://graph.facebook.com/v25.0}
+  # Approved Utility templates (issue #23). The name/language must match a template
+  # approved in Meta for this WhatsApp Business Account; see docs/WHATSAPP_TEMPLATES.md.
+  templates:
+    doctor-unavailable:
+      name: ${WA_TEMPLATE_DOCTOR_UNAVAILABLE_NAME:doctor_unavailable_reschedule_v1}
+      language: ${WA_TEMPLATE_DOCTOR_UNAVAILABLE_LANGUAGE:en}
 
 # Pilot admin API (issue #14). No default: when ADMIN_API_KEY is unset the
 # admin endpoints fail closed and reject every request.

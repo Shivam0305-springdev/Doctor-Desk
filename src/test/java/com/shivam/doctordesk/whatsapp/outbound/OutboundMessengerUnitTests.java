@@ -1,5 +1,7 @@
 package com.shivam.doctordesk.whatsapp.outbound;
 
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Map;
 import java.util.Optional;
@@ -90,5 +92,42 @@ class OutboundMessengerUnitTests {
 
         verify(messageLog).markFailed(rowId, "190", "Token expired");
         verify(messageLog, never()).markSent(any(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void templateSendGoesThroughSamePendingAndSentBookkeeping() {
+        UUID rowId = UUID.randomUUID();
+        UUID appointmentId = UUID.fromString("11111111-2222-3333-4444-555555555555");
+        DoctorUnavailableTemplate template = new DoctorUnavailableTemplate(messenger, null, null);
+        when(messageLog.insertOutboundPending(any(), any(), any(), any(), any(), any())).thenReturn(Optional.of(rowId));
+        when(client.send(eq("pnid-1"), anyString()))
+                .thenReturn(new WhatsAppClient.SendResult(true, "wamid.TPL", null, null));
+
+        template.send(CLINIC, TO, appointmentId, "Dr Rao",
+                LocalDate.of(2026, 12, 28), LocalTime.of(10, 0), LocalTime.of(11, 0),
+                "unavailability:appt-1");
+
+        ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
+        verify(messageLog).insertOutboundPending(eq(CLINIC.id()), eq(appointmentId), eq(TO), eq("TEMPLATE"),
+                eq("unavailability:appt-1"), payload.capture());
+        verify(client).send("pnid-1", payload.getValue());
+        verify(messageLog).markSent(rowId, "wamid.TPL");
+
+        Map<String, Object> sent = json.fromJson(payload.getValue(), Map.class);
+        assertThat(sent)
+                .containsEntry("messaging_product", "whatsapp")
+                .containsEntry("recipient_type", "individual")
+                .containsEntry("to", "919800000001")
+                .containsEntry("type", "template");
+        Map<String, Object> templateJson = (Map<String, Object>) sent.get("template");
+        assertThat(templateJson)
+                .containsEntry("name", "doctor_unavailable_reschedule_v1")
+                .containsEntry("language", Map.of("code", "en"));
+        assertThat(payload.getValue())
+                .contains("resched_" + appointmentId)
+                .contains("cancelyes_" + appointmentId)
+                .contains("Test Clinic")
+                .contains("Dr Rao");
     }
 }

@@ -13,6 +13,7 @@ import com.shivam.doctordesk.whatsapp.outbound.MessageFactory.Row;
 import static com.shivam.doctordesk.support.OutMsgs.body;
 import static com.shivam.doctordesk.support.OutMsgs.optionIds;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SuppressWarnings("unchecked")
 class MessageFactoryUnitTests {
@@ -25,6 +26,14 @@ class MessageFactoryUnitTests {
     private static List<Map<String, Object>> rows(OutMsg msg) {
         List<Map<String, Object>> sections = (List<Map<String, Object>>) action(msg).get("sections");
         return (List<Map<String, Object>>) sections.get(0).get("rows");
+    }
+
+    private static Map<String, Object> template(OutMsg msg) {
+        return (Map<String, Object>) msg.content().get("template");
+    }
+
+    private static List<Map<String, Object>> components(OutMsg msg) {
+        return (List<Map<String, Object>>) template(msg).get("components");
     }
 
     @Test
@@ -90,5 +99,95 @@ class MessageFactoryUnitTests {
         assertThat(rows(msg).get(0)).doesNotContainKey("description");
         assertThat(rows(msg).get(1)).doesNotContainKey("description");
         assertThat(rows(msg).get(2)).containsEntry("description", "desc");
+    }
+
+    @Test
+    void templateCarriesNameLanguageBodyParamsAndButtonPayloadsInOrder() {
+        UUID appointmentId = UUID.randomUUID();
+
+        OutMsg msg = MessageFactory.template("doctor_unavailable_reschedule_v1", "en",
+                List.of("Test Clinic", "Dr Rao", "28 Dec 2026", "10:00 AM - 11:00 AM"),
+                List.of("resched_" + appointmentId, "cancelyes_" + appointmentId),
+                appointmentId);
+
+        assertThat(msg.messageType()).isEqualTo("TEMPLATE");
+        assertThat(msg.appointmentId()).isEqualTo(appointmentId);
+        assertThat(msg.content()).containsEntry("type", "template");
+        assertThat(template(msg))
+                .containsEntry("name", "doctor_unavailable_reschedule_v1")
+                .containsEntry("language", Map.of("code", "en"));
+
+        List<Map<String, Object>> components = components(msg);
+        assertThat(components).hasSize(3);
+
+        Map<String, Object> body = components.get(0);
+        assertThat(body).containsEntry("type", "body");
+        List<Map<String, Object>> parameters = (List<Map<String, Object>>) body.get("parameters");
+        assertThat(parameters).containsExactly(
+                Map.of("type", "text", "text", "Test Clinic"),
+                Map.of("type", "text", "text", "Dr Rao"),
+                Map.of("type", "text", "text", "28 Dec 2026"),
+                Map.of("type", "text", "text", "10:00 AM - 11:00 AM"));
+
+        Map<String, Object> reschedule = components.get(1);
+        assertThat(reschedule)
+                .containsEntry("type", "button")
+                .containsEntry("sub_type", "quick_reply")
+                .containsEntry("index", "0")
+                .containsEntry("parameters",
+                        List.of(Map.of("type", "payload", "payload", "resched_" + appointmentId)));
+
+        Map<String, Object> cancel = components.get(2);
+        assertThat(cancel)
+                .containsEntry("type", "button")
+                .containsEntry("sub_type", "quick_reply")
+                .containsEntry("index", "1")
+                .containsEntry("parameters",
+                        List.of(Map.of("type", "payload", "payload", "cancelyes_" + appointmentId)));
+    }
+
+    @Test
+    void templateWithoutParamsOrButtonsOmitsComponents() {
+        OutMsg msg = MessageFactory.template("hello_world", "en_US", null, null);
+
+        assertThat(msg.messageType()).isEqualTo("TEMPLATE");
+        assertThat(msg.appointmentId()).isNull();
+        assertThat(template(msg))
+                .containsEntry("name", "hello_world")
+                .containsEntry("language", Map.of("code", "en_US"))
+                .doesNotContainKey("components");
+
+        OutMsg emptyLists = MessageFactory.template("hello_world", "en_US", List.of(), List.of());
+        assertThat(template(emptyLists)).doesNotContainKey("components");
+    }
+
+    @Test
+    void templateWithOnlyButtonsOmitsBodyComponent() {
+        OutMsg msg = MessageFactory.template("some_template", "en", List.of(), List.of("payload_1"));
+
+        assertThat(components(msg)).hasSize(1);
+        assertThat(components(msg).get(0))
+                .containsEntry("type", "button")
+                .containsEntry("index", "0");
+    }
+
+    @Test
+    void templateRejectsBlankNameLanguageParamsAndPayloads() {
+        assertThatThrownBy(() -> MessageFactory.template(" ", "en", List.of(), List.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("template name");
+        assertThatThrownBy(() -> MessageFactory.template(null, "en", List.of(), List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MessageFactory.template("name", "", List.of(), List.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("template language");
+        assertThatThrownBy(() -> MessageFactory.template("name", null, List.of(), List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MessageFactory.template("name", "en", List.of("ok", " "), List.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("body parameter");
+        assertThatThrownBy(() -> MessageFactory.template("name", "en", List.of(), List.of("")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("button payload");
     }
 }
