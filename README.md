@@ -291,6 +291,22 @@ works even while the chat is in human handoff. Duplicate or stale taps
 (already cancelled, completed, no-show) change nothing and get a clear
 "no longer active" reply with the main menu instead of silence.
 
+Tapping **Reschedule** (`resched_<appointmentId>`, issue #17) enters the
+normal booking flow with the affected appointment's doctor preselected and,
+where another active doctor shares the specialization, a *Change doctor*
+option for those alternatives (if the original doctor is no longer active,
+the alternatives are offered instead). It also works during human handoff.
+The original appointment is never touched while choosing: on confirm, the
+replacement seat is taken first and only then is the original cancelled and
+its seat returned, all in one transaction — so if the replacement window is
+full/unavailable, the patient already has an appointment that day, or the
+booking fails, the original appointment and seat remain unchanged and the
+patient is told so and can choose again. On success the patient gets the new
+appointment details with confirmation that the previous appointment was
+cancelled. Stale or duplicate taps (already rescheduled/cancelled,
+completed, no-show, another patient's appointment) change nothing and get a
+clear "can no longer be rescheduled" reply with the main menu.
+
 ---
 
 ## Webhook Security

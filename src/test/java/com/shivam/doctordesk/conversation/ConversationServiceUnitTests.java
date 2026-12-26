@@ -21,6 +21,7 @@ import com.shivam.doctordesk.booking.BookingService;
 import com.shivam.doctordesk.common.JsonSupport;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.AppointmentView;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.ReschedulableAppointment;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.SlotWindow;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
@@ -750,6 +751,404 @@ class ConversationServiceUnitTests {
             service.handle(CLINIC, media("IMAGE"));
 
             assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
+        }
+    }
+
+    // ------------------------------------------------------------------ reschedule (issue #17)
+
+    @Nested
+    class RescheduleFlow {
+
+        private final UUID originalId = UUID.randomUUID();
+        private final Doctor drC = new Doctor(UUID.randomUUID(), "Dr C", "general");
+        private final Doctor drD = new Doctor(UUID.randomUUID(), "Dr D", "ENT");
+        private final Doctor drE = new Doctor(UUID.randomUUID(), "Dr E", "General");
+
+        private void givenReschedulable(Doctor originalDoctor, String specialization) {
+            when(booking.findRescheduleRequired(CLINIC.id(), PATIENT_ID, originalId)).thenReturn(
+                    Optional.of(new ReschedulableAppointment(originalId, originalDoctor.id(),
+                            originalDoctor.name(), specialization, tomorrow(),
+                            LocalTime.of(10, 0), LocalTime.of(11, 0))));
+        }
+
+        private SessionContext rescheduleCtx(Doctor doctor) {
+            return SessionContext.empty().withDoctor(doctor.id())
+                    .withRescheduleAppointment(originalId);
+        }
+
+        private static List<String> dateListIdsWithChangeDoctor() {
+            List<String> ids = new java.util.ArrayList<>(dateListIds());
+            ids.add(ids.size() - 1, "change_doctor");
+            return ids;
+        }
+
+        @Test
+        void reschedulePreselectsOriginalDoctorAndOffersSameSpecializationAlternatives() {
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(drD, drC, DR_A));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_" + originalId));
+
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(DR_A));
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIdsWithChangeDoctor());
+            assertThat(body(out.get(0))).contains("Rescheduling").contains("stays in place")
+                    .contains("Dr A");
+            verify(bookingService, never()).book(any(), any(), any(), any(), any());
+            verify(bookingService, never()).reschedule(any(), any(), any(), any(), any(), any());
+        }
+
+        @Test
+        void rescheduleWithoutAlternativesHasNoChangeDoctorRow() {
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, DR_B));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_" + originalId));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(DR_A));
+        }
+
+        @Test
+        void rescheduleWithBlankSpecializationSupportsNoAlternatives() {
+            givenReschedulable(DR_A, null);
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, drC));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_" + originalId));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+        }
+
+        @Test
+        void staleRescheduleTapGetsClearReplyAndMenu() {
+            when(booking.findRescheduleRequired(CLINIC.id(), PATIENT_ID, originalId))
+                    .thenReturn(Optional.empty());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_" + originalId));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("can no longer be rescheduled")
+                    .contains("No further change was made");
+            assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+            assertThat(savedContext()).isEqualTo(SessionContext.empty());
+            verify(bookingService, never()).reschedule(any(), any(), any(), any(), any(), any());
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void malformedRescheduleTapGetsStaleReplyWithoutLookup() {
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_not-a-uuid"));
+
+            assertThat(body(out.get(0))).contains("can no longer be rescheduled");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+            verify(booking, never()).findRescheduleRequired(any(), any(), any());
+        }
+
+        @Test
+        void rescheduleFromNoticeIsHandledDuringHandoff() {
+            givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(1));
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_" + originalId));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(DR_A));
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void changeDoctorListsOriginalAndSameSpecializationAlternativesOnly() {
+            givenSession(State.AWAITING_DATE, rescheduleCtx(DR_A), Duration.ZERO);
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, drC, drD));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("change_doctor"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("doc_" + DR_A.id(), "doc_" + drC.id());
+            assertThat(body(out.get(0))).contains("stays in place");
+            assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(DR_A));
+        }
+
+        @Test
+        void choosingAlternativeDoctorKeepsOriginalInContext() {
+            givenSession(State.AWAITING_DOCTOR, rescheduleCtx(DR_A), Duration.ZERO);
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, drC, drD));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("doc_" + drC.id()));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIdsWithChangeDoctor());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(drC));
+        }
+
+        @Test
+        void choosingNonAlternativeDoctorRepromptsRescheduleDoctorList() {
+            givenSession(State.AWAITING_DOCTOR, rescheduleCtx(DR_A), Duration.ZERO);
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, drC, drD));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("doc_" + drD.id()));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(1))).containsExactly("doc_" + DR_A.id(), "doc_" + drC.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(DR_A));
+        }
+
+        @Test
+        void doctorChoiceAfterOriginalTurnedStaleGetsStaleReply() {
+            givenSession(State.AWAITING_DOCTOR, rescheduleCtx(DR_A), Duration.ZERO);
+            when(booking.findRescheduleRequired(CLINIC.id(), PATIENT_ID, originalId))
+                    .thenReturn(Optional.empty());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("doc_" + drC.id()));
+
+            assertThat(body(out.get(0))).contains("can no longer be rescheduled");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+
+        @Test
+        void originalDoctorInactiveWithSeveralAlternativesShowsDoctorList() {
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(drC, drE, drD));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_" + originalId));
+
+            assertThat(optionIds(out.get(0))).containsExactly("doc_" + drC.id(), "doc_" + drE.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+            assertThat(savedContext()).isEqualTo(
+                    SessionContext.empty().withRescheduleAppointment(originalId));
+        }
+
+        @Test
+        void originalDoctorInactiveWithOneAlternativePreselectsIt() {
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(drC, drD));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_" + originalId));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+            assertThat(body(out.get(0))).contains("Dr A is currently unavailable")
+                    .contains("Dr C").contains("stays in place");
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(drC));
+        }
+
+        @Test
+        void noDoctorAvailableToRescheduleLeavesOriginalUnchanged() {
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(drD));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("resched_" + originalId));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("no doctor is currently available")
+                    .contains("nothing was changed");
+            assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+
+        @Test
+        void changeDoctorWhenAlternativesDisappearedReturnsToDates() {
+            givenSession(State.AWAITING_DATE, rescheduleCtx(DR_A), Duration.ZERO);
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("change_doctor"));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("No other doctor")
+                    .contains("has not been changed");
+            assertThat(optionIds(out.get(1))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(DR_A));
+        }
+
+        @Test
+        void changeDoctorAfterOriginalTurnedStaleGetsStaleReply() {
+            givenSession(State.AWAITING_DATE, rescheduleCtx(DR_A), Duration.ZERO);
+            when(booking.findRescheduleRequired(CLINIC.id(), PATIENT_ID, originalId))
+                    .thenReturn(Optional.empty());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("change_doctor"));
+
+            assertThat(body(out.get(0))).contains("can no longer be rescheduled");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+        }
+
+        @Test
+        void changeDoctorRowOutsideRescheduleRepromptsDates() {
+            givenSession(State.AWAITING_DATE,
+                    SessionContext.empty().withDoctor(DR_A.id()), Duration.ZERO);
+
+            List<OutMsg> out = service.handle(CLINIC, reply("change_doctor"));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(1))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+        }
+
+        @Test
+        void dateWithoutSlotsDuringRescheduleKeepsChangeDoctorRow() {
+            givenSession(State.AWAITING_DATE, rescheduleCtx(DR_A), Duration.ZERO);
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, drC));
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), tomorrow())).thenReturn(List.of());
+
+            List<OutMsg> out = service.handle(CLINIC, reply(dateId(tomorrow())));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIdsWithChangeDoctor());
+            assertThat(body(out.get(0))).contains("no available slots");
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext().rescheduleAppointmentId()).isEqualTo(originalId.toString());
+        }
+
+        @Test
+        void doctorGoingInactiveMidFlowOffersAlternativesOnReprompt() {
+            givenSession(State.AWAITING_DATE, rescheduleCtx(DR_A), Duration.ZERO);
+            when(clinics.findDoctor(CLINIC.id(), DR_A.id())).thenReturn(Optional.empty());
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(drC, drE));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("date_next_year"));
+
+            assertThat(out).hasSize(2);
+            assertThat(optionIds(out.get(1))).containsExactly("doc_" + drC.id(), "doc_" + drE.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DOCTOR);
+            assertThat(savedContext().rescheduleAppointmentId()).isEqualTo(originalId.toString());
+        }
+
+        @Test
+        void windowFillingDuringRescheduleSaysOriginalStillInPlace() {
+            SessionContext ctx = rescheduleCtx(DR_A).withDate(tomorrow().toString());
+            givenSession(State.AWAITING_WINDOW, ctx, Duration.ZERO);
+            SlotWindow full = window(DR_A, tomorrow(), 5, 5);
+            SlotWindow open = window(DR_A, tomorrow(), 5, 0);
+            when(booking.findWindow(CLINIC.id(), full.id())).thenReturn(Optional.of(full));
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), tomorrow())).thenReturn(List.of(open));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("win_" + full.id()));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("now full").contains("still in place");
+            assertThat(optionIds(out.get(1))).containsExactly("win_" + open.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+            assertThat(savedContext().rescheduleAppointmentId()).isEqualTo(originalId.toString());
+        }
+
+        @Test
+        void confirmPromptExplainsOriginalCancelledOnlyOnBooking() {
+            SessionContext ctx = rescheduleCtx(DR_A).withDate(tomorrow().toString());
+            givenSession(State.AWAITING_WINDOW, ctx, Duration.ZERO);
+            SlotWindow w = window(DR_A, tomorrow(), 5, 2);
+            when(booking.findWindow(CLINIC.id(), w.id())).thenReturn(Optional.of(w));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("win_" + w.id()));
+
+            assertThat(body(out.get(0))).contains("confirm your new appointment")
+                    .contains("cancelled only when this new slot is booked");
+            assertThat(optionIds(out.get(0))).containsExactly("confirm_yes", "confirm_change", "menu");
+            assertThat(savedState()).isEqualTo(State.AWAITING_CONFIRM);
+        }
+
+        private SlotWindow givenAwaitingRescheduleConfirm() {
+            SlotWindow w = window(DR_A, tomorrow(), 5, 2);
+            SessionContext ctx = rescheduleCtx(DR_A).withDate(tomorrow().toString())
+                    .withWindow(w.id().toString());
+            givenSession(State.AWAITING_CONFIRM, ctx, Duration.ZERO);
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), tomorrow())).thenReturn(List.of(w));
+            return w;
+        }
+
+        @Test
+        void confirmReschedulesAtomicallyAndReportsPreviousCancelled() {
+            SlotWindow w = givenAwaitingRescheduleConfirm();
+            UUID replacementId = UUID.randomUUID();
+            when(bookingService.reschedule(CLINIC.id(), PATIENT_ID, originalId, DR_A.id(), w.id(), "Dr A"))
+                    .thenReturn(new BookingService.Rescheduled(new BookingService.Booked(
+                            replacementId, 3, "Expected ~10:20 AM (subject to queue)",
+                            tomorrow(), w.start(), w.end(), "Dr A")));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(out).hasSize(1);
+            assertThat(out.get(0).appointmentId()).isEqualTo(replacementId);
+            assertThat(body(out.get(0))).contains("Appointment rescheduled")
+                    .contains("previous appointment has been cancelled");
+            assertThat(savedState()).isEqualTo(State.BOOKED_EXPECTED);
+            assertThat(savedContext()).isEqualTo(SessionContext.empty());
+            verify(bookingService, never()).book(any(), any(), any(), any(), any());
+        }
+
+        @Test
+        void confirmWhenReplacementFullKeepsOriginalAndChoosesAgain() {
+            SlotWindow w = givenAwaitingRescheduleConfirm();
+            when(bookingService.reschedule(any(), any(), any(), any(), any(), any()))
+                    .thenReturn(new BookingService.Full());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("now full").contains("still in place");
+            assertThat(optionIds(out.get(1))).containsExactly("win_" + w.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+            assertThat(savedContext().windowId()).isNull();
+            assertThat(savedContext().rescheduleAppointmentId()).isEqualTo(originalId.toString());
+        }
+
+        @Test
+        void confirmWhenAlreadyBookedThatDayKeepsOriginalAndChoosesAnotherDay() {
+            givenAwaitingRescheduleConfirm();
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A, drC));
+            when(bookingService.reschedule(any(), any(), any(), any(), any(), any()))
+                    .thenReturn(new BookingService.AlreadyBooked());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("already have an appointment")
+                    .contains("nothing was changed").contains("still needs rescheduling");
+            assertThat(optionIds(out.get(1))).containsExactlyElementsOf(dateListIdsWithChangeDoctor());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext().date()).isNull();
+            assertThat(savedContext().rescheduleAppointmentId()).isEqualTo(originalId.toString());
+        }
+
+        @Test
+        void confirmWhenOriginalTurnedStaleGetsClearReplyAndMenu() {
+            givenAwaitingRescheduleConfirm();
+            when(bookingService.reschedule(any(), any(), any(), any(), any(), any()))
+                    .thenReturn(new BookingService.Stale());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("can no longer be rescheduled")
+                    .contains("No further change was made");
+            assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+            assertThat(savedContext()).isEqualTo(SessionContext.empty());
+        }
+
+        @Test
+        void confirmWithBrokenRescheduleContextReentersRescheduleFlow() {
+            givenSession(State.AWAITING_CONFIRM, rescheduleCtx(DR_A), Duration.ZERO);
+            givenReschedulable(DR_A, "General");
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("confirm_yes"));
+
+            assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+            assertThat(savedContext()).isEqualTo(rescheduleCtx(DR_A));
+            verify(bookingService, never()).book(any(), any(), any(), any(), any());
+            verify(bookingService, never()).reschedule(any(), any(), any(), any(), any(), any());
         }
     }
 

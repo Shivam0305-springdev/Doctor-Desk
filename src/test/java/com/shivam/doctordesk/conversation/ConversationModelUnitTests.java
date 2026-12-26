@@ -42,6 +42,22 @@ class ConversationModelUnitTests {
     }
 
     @Test
+    void sessionContextRescheduleIdSurvivesDoctorDateAndWindowWithers() {
+        UUID doctor = UUID.randomUUID();
+        UUID original = UUID.randomUUID();
+        SessionContext ctx = SessionContext.empty().withRescheduleAppointment(original)
+                .withDoctor(doctor).withDate("2026-12-24").withWindow("w1");
+
+        assertThat(ctx).isEqualTo(new SessionContext(
+                doctor.toString(), "2026-12-24", "w1", original.toString()));
+        assertThat(ctx.withDoctor(null).rescheduleAppointmentId()).isEqualTo(original.toString());
+        assertThat(ctx.withDate(null).rescheduleAppointmentId()).isEqualTo(original.toString());
+        assertThat(ctx.withWindow(null).rescheduleAppointmentId()).isEqualTo(original.toString());
+        assertThat(ctx.withRescheduleAppointment(null).rescheduleAppointmentId()).isNull();
+        assertThat(SessionContext.empty().rescheduleAppointmentId()).isNull();
+    }
+
+    @Test
     void sessionContextIgnoresUnknownJsonFields() {
         SessionContext ctx = TestJson.support()
                 .fromJson("{\"doctorId\":\"d\",\"date\":\"2026-12-24\",\"legacy\":true}", SessionContext.class);
@@ -59,6 +75,19 @@ class ConversationModelUnitTests {
 
         assertThat(optionIds(msg)).hasSize(10).allMatch(id -> id.startsWith("doc_"));
         assertThat(body(msg)).contains("first 10");
+    }
+
+    @Test
+    void rescheduleDoctorListMarksOriginalAndNotesTruncation() {
+        List<Doctor> doctors = IntStream.range(0, 12)
+                .mapToObj(i -> new Doctor(UUID.randomUUID(), "Dr " + i, "General"))
+                .toList();
+
+        OutMsg msg = Replies.rescheduleDoctorList(doctors, doctors.get(0).id());
+
+        assertThat(optionIds(msg)).hasSize(10).allMatch(id -> id.startsWith("doc_"));
+        assertThat(optionIds(msg).get(0)).isEqualTo("doc_" + doctors.get(0).id());
+        assertThat(body(msg)).contains("stays in place").contains("first 10");
     }
 
     @Test

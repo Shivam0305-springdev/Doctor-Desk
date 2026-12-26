@@ -4,6 +4,7 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 import com.shivam.doctordesk.booking.BookingService;
 import com.shivam.doctordesk.common.Fmt;
@@ -46,8 +47,34 @@ final class Replies {
                 "Choose a doctor", "Doctors", rows);
     }
 
-    /** List of bookable dates (first = today). Row ids are date_<yyyy-MM-dd>; patients may also type a date. */
-    static OutMsg dateChoice(String doctorName, List<LocalDate> dates, String intro) {
+    /**
+     * Doctor choice while rescheduling (issue #17): the original doctor first
+     * (marked as the current doctor) plus same-specialization alternatives.
+     * Row ids stay doc_<id> so the normal doctor step handles the tap.
+     */
+    static OutMsg rescheduleDoctorList(List<Doctor> doctors, UUID originalDoctorId) {
+        List<Row> rows = doctors.stream()
+                .map(d -> new Row("doc_" + d.id(), d.name(),
+                        (d.id().equals(originalDoctorId) ? "Your current doctor • " : "")
+                                + (d.specialization() == null ? "General" : d.specialization())))
+                .toList();
+        String extra = doctors.size() > 10 ? "\n(Only the first 10 doctors are shown)" : "";
+        return MessageFactory.list(
+                "Rescheduling your appointment. Your current appointment stays in place "
+                        + "until you confirm a new slot.\nWhich doctor would you like to visit?"
+                        + BACK_HINT + extra,
+                "Choose a doctor", "Doctors", rows);
+    }
+
+    /**
+     * List of bookable dates (first = today). Row ids are date_<yyyy-MM-dd>;
+     * patients may also type a date. While rescheduling with a
+     * same-specialization alternative available, a {@code change_doctor}
+     * row lets the patient switch doctor without losing the original
+     * appointment (issue #17).
+     */
+    static OutMsg dateChoice(String doctorName, List<LocalDate> dates, String intro,
+                             boolean offerDoctorChange) {
         String body = (intro == null ? "" : intro + "\n\n")
                 + doctorName + " appointment.\nWhich day? Choose below or type a date (e.g. "
                 + DATE_EXAMPLE + ")." + BACK_HINT;
@@ -60,6 +87,9 @@ final class Replies {
                 default -> d.format(Fmt.DAY_DATE);
             };
             rows.add(new Row("date_" + d, title, null));
+        }
+        if (offerDoctorChange) {
+            rows.add(new Row("change_doctor", "Change doctor", "Same-specialization doctors"));
         }
         rows.add(new Row("menu", "Main menu", null));
         return MessageFactory.list(body, "Choose date", "Next " + dates.size() + " days", rows);
@@ -90,11 +120,15 @@ final class Replies {
                 "Choose time", "Available windows", rows);
     }
 
-    static OutMsg confirm(String doctorName, LocalDate date, LocalTime start, LocalTime end) {
-        String body = "Please confirm:\n"
+    static OutMsg confirm(String doctorName, LocalDate date, LocalTime start, LocalTime end,
+                          boolean reschedule) {
+        String body = (reschedule ? "Please confirm your new appointment:\n" : "Please confirm:\n")
                 + "Doctor: " + doctorName + "\n"
                 + "Date: " + date.format(Fmt.DATE) + "\n"
                 + "Time window: " + Fmt.window(start, end) + "\n\n"
+                + (reschedule
+                        ? "Your current appointment will be cancelled only when this new slot is booked.\n"
+                        : "")
                 + "Note: This is not a fixed time. You will be called during this window according to the queue.";
         return MessageFactory.buttons(body, List.of(
                 new Btn("confirm_yes", "Confirm"),
@@ -103,16 +137,70 @@ final class Replies {
     }
 
     static OutMsg booked(BookingService.Booked b) {
-        String body = "✅ Appointment booked!\n"
-                + "Doctor: " + b.doctorName() + "\n"
+        return MessageFactory.buttons("✅ Appointment booked!\n" + bookedDetails(b), List.of(
+                new Btn("myappts", "My appointments"),
+                new Btn("menu", "Main menu")), b.appointmentId());
+    }
+
+    /** Clear success result for a reschedule: new slot booked, previous appointment cancelled. */
+    static OutMsg rescheduled(BookingService.Booked b) {
+        String body = "✅ Appointment rescheduled!\n" + bookedDetails(b)
+                + "\n\nYour previous appointment has been cancelled.";
+        return MessageFactory.buttons(body, List.of(
+                new Btn("myappts", "My appointments"),
+                new Btn("menu", "Main menu")), b.appointmentId());
+    }
+
+    private static String bookedDetails(BookingService.Booked b) {
+        return "Doctor: " + b.doctorName() + "\n"
                 + "Date: " + b.date().format(Fmt.DATE) + "\n"
                 + "Time window: " + Fmt.window(b.start(), b.end()) + "\n"
                 + "Queue number: " + b.queuePosition() + "\n"
                 + b.expectedNote() + "\n\n"
                 + "This is an estimated time; you will be called according to the clinic queue.";
-        return MessageFactory.buttons(body, List.of(
-                new Btn("myappts", "My appointments"),
-                new Btn("menu", "Main menu")), b.appointmentId());
+    }
+
+    /** Intro shown at the reschedule date step: nothing is lost until a new slot is confirmed. */
+    static String rescheduleLine() {
+        return "Rescheduling your appointment. Your current appointment stays in place "
+                + "until you confirm a new slot.";
+    }
+
+    /** Intro when the original doctor is inactive and a same-specialization doctor is preselected. */
+    static String rescheduleWithAlternativeLine(String originalDoctorName, String alternativeDoctorName) {
+        return originalDoctorName + " is currently unavailable, so " + alternativeDoctorName
+                + " (same specialization) is selected. Your current appointment stays in place "
+                + "until you confirm a new slot.";
+    }
+
+    /** Replacement window filled first: the original appointment is unchanged, choose again. */
+    static OutMsg rescheduleWindowFull() {
+        return MessageFactory.text("Sorry, this time window is now full, so nothing was changed — "
+                + "your current appointment is still in place. Please choose another below 👇");
+    }
+
+    /** A same-day appointment already exists: the original appointment is unchanged, choose again. */
+    static OutMsg rescheduleAlreadyBooked() {
+        return MessageFactory.text("You already have an appointment with this doctor on this day, "
+                + "so nothing was changed — your current appointment still needs rescheduling. "
+                + "Please choose another day or doctor below 👇");
+    }
+
+    static OutMsg noAlternativeDoctors() {
+        return MessageFactory.text("No other doctor with the same specialization is currently "
+                + "available. Your current appointment has not been changed.");
+    }
+
+    /** No doctor can take the reschedule right now; the original appointment is unchanged. */
+    static OutMsg rescheduleUnavailable() {
+        return MessageFactory.text("Sorry, no doctor is currently available to reschedule this "
+                + "appointment, so nothing was changed. Please contact the reception.");
+    }
+
+    /** Stale/duplicate reschedule tap: no further change was made; say so plainly. */
+    static OutMsg rescheduleGone() {
+        return MessageFactory.text("This appointment can no longer be rescheduled — it may already "
+                + "have been rescheduled or cancelled. No further change was made.");
     }
 
     static OutMsg alreadyBooked() {
