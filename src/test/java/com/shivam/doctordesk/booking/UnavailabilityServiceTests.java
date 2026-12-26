@@ -484,11 +484,12 @@ class UnavailabilityServiceTests {
                     phone_e164 VARCHAR(20) NOT NULL, full_name VARCHAR(150),
                     opted_out BOOLEAN NOT NULL DEFAULT FALSE)
                 """).update();
-        // Mirrors migration V7 (issue #16).
+        // Mirrors migrations V7 (issue #16) + V8 (issue #18).
         jdbc.sql("""
                 CREATE TABLE t_notification_outbox (
                     id UUID PRIMARY KEY, clinic_id UUID NOT NULL,
                     unavailability_id UUID NOT NULL, appointment_id UUID NOT NULL,
+                    notice_kind VARCHAR(20) NOT NULL DEFAULT 'INITIAL',
                     idempotency_key VARCHAR(160) NOT NULL,
                     recipient_phone VARCHAR(20) NOT NULL, doctor_name VARCHAR(150) NOT NULL,
                     appointment_date DATE NOT NULL, window_start TIME NOT NULL, window_end TIME NOT NULL,
@@ -500,9 +501,12 @@ class UnavailabilityServiceTests {
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     CONSTRAINT uq_notification_outbox_key UNIQUE (idempotency_key),
-                    CONSTRAINT uq_notification_outbox_appointment UNIQUE (unavailability_id, appointment_id),
+                    CONSTRAINT uq_notification_outbox_appointment_kind
+                        UNIQUE (unavailability_id, appointment_id, notice_kind),
+                    CONSTRAINT chk_notification_outbox_kind
+                        CHECK (notice_kind IN ('INITIAL', 'REMINDER')),
                     CONSTRAINT chk_notification_outbox_status
-                        CHECK (status IN ('QUEUED', 'SENDING', 'SENT', 'FAILED')),
+                        CHECK (status IN ('QUEUED', 'SENDING', 'SENT', 'FAILED', 'SKIPPED')),
                     CONSTRAINT chk_notification_outbox_attempts CHECK (attempts >= 0))
                 """).update();
     }

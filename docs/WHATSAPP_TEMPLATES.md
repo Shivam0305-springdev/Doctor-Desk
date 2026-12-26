@@ -82,7 +82,10 @@ with the same idempotency key sends nothing twice.
 
 Deciding *when* to send — consuming a `CONFIRMED` doctor-unavailability
 record and notifying every affected patient — is the outbox/dispatch step of
-issue #16, not this template support. Both button taps are handled by the
+issue #16, not this template support. The one non-responder reminder
+(issue #18) reuses this same approved template and button payloads, under
+its own idempotency key (`unavail-reminder:<unavailabilityId>:<appointmentId>`);
+no second template needs Meta approval for it. Both button taps are handled by the
 conversation flow: `cancelyes_<appointmentId>` cancels the affected
 appointment (issue #15), and `resched_<appointmentId>` enters the booking
 flow with the original doctor preselected (same-specialization alternatives

@@ -56,7 +56,10 @@ import jakarta.validation.constraints.Size;
  * — repeating it returns {@code alreadyConfirmed: true} and enqueues
  * nothing twice. The notifications endpoint makes delivery outcomes,
  * including {@code FAILED} notices needing manual follow-up, queryable
- * (filter with {@code ?status=FAILED}).
+ * (filter with {@code ?status=FAILED}); each row's {@code kind} separates
+ * the initial notice from its one reminder (issue #18), and the
+ * clinic-wide receptionist list lives on
+ * {@link AdminNotificationFollowUpController}.
  *
  * <p>Clinic and doctor access is validated on every call: the clinic must
  * exist and be active, the doctor must be an active doctor of that clinic,
@@ -158,17 +161,21 @@ public class AdminUnavailabilityController {
      * manually; this endpoint is admin-key protected like the rest.
      */
     public record NotificationResponse(
-            UUID id, UUID appointmentId, String idempotencyKey, String recipientPhone,
+            UUID id, UUID clinicId, UUID unavailabilityId, UUID appointmentId,
+            NotificationOutboxRepository.Kind kind, String idempotencyKey, String recipientPhone,
+            String doctorName, LocalDate appointmentDate, LocalTime windowStart, LocalTime windowEnd,
             NotificationOutboxRepository.Status status, int attempts,
             Instant nextAttemptAt, Instant sentAt,
             String lastErrorCode, String lastErrorMessage,
             Instant createdAt, Instant updatedAt) {
 
         static NotificationResponse from(Entry entry) {
-            return new NotificationResponse(entry.id(), entry.appointmentId(), entry.idempotencyKey(),
-                    entry.recipientPhone(), entry.status(), entry.attempts(), entry.nextAttemptAt(),
-                    entry.sentAt(), entry.lastErrorCode(), entry.lastErrorMessage(),
-                    entry.createdAt(), entry.updatedAt());
+            return new NotificationResponse(entry.id(), entry.clinicId(), entry.unavailabilityId(),
+                    entry.appointmentId(), entry.kind(), entry.idempotencyKey(),
+                    entry.recipientPhone(), entry.doctorName(), entry.appointmentDate(),
+                    entry.windowStart(), entry.windowEnd(), entry.status(), entry.attempts(),
+                    entry.nextAttemptAt(), entry.sentAt(), entry.lastErrorCode(),
+                    entry.lastErrorMessage(), entry.createdAt(), entry.updatedAt());
         }
     }
 
@@ -204,9 +211,9 @@ public class AdminUnavailabilityController {
     }
 
     /**
-     * Delivery outcomes for one unavailability's notices, oldest first.
-     * {@code ?status=FAILED} lists only the failed/undeliverable notices
-     * staff must follow up manually.
+     * Delivery outcomes for one unavailability's notices (initial and
+     * reminder), soonest appointment first. {@code ?status=FAILED} lists
+     * only the failed/undeliverable notices staff must follow up manually.
      */
     @GetMapping("/{unavailabilityId}/notifications")
     public List<NotificationResponse> notifications(

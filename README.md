@@ -200,6 +200,9 @@ All secrets come from environment variables. Never commit them.
 | `NOTIFICATION_DISPATCH_BATCH_SIZE` | Max notices claimed per dispatch poll (default: `20`) |
 | `NOTIFICATION_DISPATCH_SENDS_PER_SECOND` | Dispatch send-rate limit (default: `5`) |
 | `NOTIFICATION_DISPATCH_MAX_ATTEMPTS` | Send attempts before a notice is `FAILED` for manual follow-up (default: `5`) |
+| `NOTIFICATION_REMINDER_ENABLED` | Schedule the one non-responder reminder (default: `true`; `false` pauses scheduling, the follow-up list keeps working) |
+| `NOTIFICATION_REMINDER_DELAY_SECONDS` | Delay after the initial notice is delivered before the one reminder (default: `10800`, 3 hours) |
+| `NOTIFICATION_REMINDER_BATCH_SIZE` | Max reminders enqueued per reminder scan (default: `100`) |
 
 ```yaml
 # application.yaml
@@ -261,8 +264,37 @@ in the clinic, or unknown unavailability id, `409` wrong state for the action
 (e.g. previewing after confirmation). Delivery outcomes are queryable per
 unavailability — `GET .../doctor-unavailability/<id>/notifications`, or
 `?status=FAILED` for only the notices staff must follow up manually (each
-row carries attempts and the last error). The template the dispatcher sends
-is implemented (issue #23, below).
+row carries its `kind` — `INITIAL` or `REMINDER` — attempts and the last
+error). The template the dispatcher sends is implemented (issue #23, below).
+
+### Non-responders, one reminder, and the receptionist follow-up list
+
+A patient who has not rescheduled or cancelled within
+`NOTIFICATION_REMINDER_DELAY_SECONDS` (default 3 hours) of the initial
+notice being delivered gets **exactly one reminder** — the same template
+and buttons, enqueued in the same outbox under its own idempotency key
+(`unavail-reminder:<unavailabilityId>:<appointmentId>`), so retried
+scheduling or dispatch can never duplicate it and it is not deduplicated
+against the first notice. A notice whose patient already decided before
+dispatch is recorded `SKIPPED` and never sent. Nothing is ever
+auto-cancelled: with no response after the reminder the appointment stays
+booked as `RESCHEDULE_REQUIRED` (pending the patient's decision).
+
+Receptionists get the manual-contact list from the admin API:
+
+```bash
+curl "localhost:8080/api/admin/clinics/<clinicId>/notification-follow-ups" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+# optional: ?reason=FAILED_DELIVERY | ?reason=NON_RESPONDER, &limit=50 (default 100, max 500)
+```
+
+Each row is a still-undecided appointment that either could not be reached
+(`FAILED_DELIVERY` — initial notice or reminder terminally failed,
+including opted-out patients) or has not responded within the reminder
+delay (`NON_RESPONDER`), with patient name/phone, doctor, appointment
+date/window and the delivery context (status, attempts, sent-at, last
+error) of both notices. A patient who reschedules or cancels drops off
+the list immediately.
 
 ### WhatsApp Utility template: doctor unavailable
 

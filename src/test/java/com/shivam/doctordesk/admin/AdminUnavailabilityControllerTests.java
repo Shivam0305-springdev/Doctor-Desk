@@ -272,6 +272,7 @@ class AdminUnavailabilityControllerTests {
     @Test
     void notificationsAreQueryableIncludingFailedForManualFollowUp() throws Exception {
         Entry failed = new Entry(UUID.randomUUID(), CLINIC_ID, UNAVAILABILITY_ID, APPOINTMENT_ID,
+                NotificationOutboxRepository.Kind.INITIAL,
                 "unavail:" + UNAVAILABILITY_ID + ":" + APPOINTMENT_ID, "+919800000001", "Dr A",
                 DATE, LocalTime.of(10, 0), LocalTime.of(11, 0),
                 NotificationOutboxRepository.Status.FAILED, 5,
@@ -291,6 +292,9 @@ class AdminUnavailabilityControllerTests {
                 .andExpect(jsonPath("$[0].attempts").value(5))
                 .andExpect(jsonPath("$[0].lastErrorCode").value("131026"))
                 .andExpect(jsonPath("$[0].recipientPhone").value("+919800000001"))
+                .andExpect(jsonPath("$[0].kind").value("INITIAL"))
+                .andExpect(jsonPath("$[0].doctorName").value("Dr A"))
+                .andExpect(jsonPath("$[0].appointmentDate").value(DATE.toString()))
                 .andExpect(jsonPath("$[0].appointmentId").value(APPOINTMENT_ID.toString()));
 
         UUID unknown = UUID.randomUUID();
