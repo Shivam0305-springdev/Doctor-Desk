@@ -82,6 +82,10 @@ with the same idempotency key sends nothing twice.
 
 Deciding *when* to send — consuming a `CONFIRMED` doctor-unavailability
 record and notifying every affected patient — is the outbox/dispatch step of
-issue #16, not this template support. Handling the `resched_<appointmentId>`
-tap is the reschedule flow; `cancelyes_<appointmentId>` is already handled by
-the conversation flow.
+issue #16, not this template support. Both button taps are handled by the
+conversation flow: `cancelyes_<appointmentId>` cancels the affected
+appointment (issue #15), and `resched_<appointmentId>` enters the booking
+flow with the original doctor preselected (same-specialization alternatives
+where supported) and swaps the appointments atomically on confirm, so the
+original booking is never lost for a replacement that did not book
+(issue #17).

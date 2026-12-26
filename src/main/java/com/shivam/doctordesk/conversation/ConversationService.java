@@ -22,6 +22,7 @@ import com.shivam.doctordesk.booking.BookingService;
 import com.shivam.doctordesk.common.JsonSupport;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.AppointmentView;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.ReschedulableAppointment;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.SlotWindow;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
@@ -40,10 +41,17 @@ import com.shivam.doctordesk.whatsapp.inbound.InboundMessage.Kind;
  * Flow:
  *   IDLE --book--> [AWAITING_DOCTOR] --doc_<id>--> AWAITING_DATE --date_<yyyy-MM-dd> or typed date--> AWAITING_WINDOW
  *        --win_<id>--> AWAITING_CONFIRM --confirm_yes--> BOOKED_EXPECTED
- * Global in every state: menu, reception (HUMAN_HANDOFF), emergency words, myappts, appt_<id>, cancelyes_<id>.
- * cancelyes_<id> is routed before the HUMAN_HANDOFF silence below: the unavailability notice's
- * cancel button (issue #15) must work even while a receptionist has the chat, and a stale tap
- * still gets a clear reply instead of silence. Other input stays silent during handoff.
+ * Global in every state: menu, reception (HUMAN_HANDOFF), emergency words, myappts, appt_<id>,
+ * cancelyes_<id>, resched_<id>.
+ * cancelyes_<id> and resched_<id> are routed before the HUMAN_HANDOFF silence below: the
+ * unavailability notice's buttons (issues #15/#17) must work even while a receptionist has the
+ * chat, and a stale tap still gets a clear reply instead of silence. Other input stays silent
+ * during handoff.
+ * resched_<id> enters this same booking flow with the affected appointment's doctor preselected
+ * (same-specialization alternatives via the change_doctor row where supported) and the original
+ * appointment id in the session context; confirm then books the replacement and cancels the
+ * original atomically (BookingService.reschedule), so abandoning or failing the flow never
+ * loses the existing booking.
  * AWAITING_DOCTOR is skipped when there is only one doctor. Dates are limited to today plus the next 6 days.
  * Unrecognised free text or unsupported media moves the session to HUMAN_HANDOFF, except at AWAITING_DATE,
  * where typed text is read as a date and unreadable input re-prompts.
@@ -153,12 +161,15 @@ public class ConversationService {
         if (id.equals("menu") || MENU_WORDS.contains(text)) {
             return toMenu(clinic);
         }
-        // Before the handoff silence: cancelling from the unavailability
-        // notice (or My appointments) is an explicit patient action on a
-        // specific appointment, so it is handled — and answered, including
-        // the stale case — even during HUMAN_HANDOFF (issue #15).
+        // Before the handoff silence: cancelling or rescheduling from the
+        // unavailability notice (or My appointments) is an explicit patient
+        // action on a specific appointment, so it is handled — and answered,
+        // including the stale case — even during HUMAN_HANDOFF (issues #15/#17).
         if (id.startsWith("cancelyes_")) {
             return cancelAppointment(clinic, patientId, id);
+        }
+        if (id.startsWith("resched_")) {
+            return startReschedule(clinic, patientId, id);
         }
         if (state == State.HUMAN_HANDOFF) {
             return Step.silent(state, ctx); // The receptionist is handling the chat; keep the bot silent
@@ -173,11 +184,11 @@ public class ConversationService {
             return showMyAppointments(clinic, patientId);
         }
         if (id.equals("book") || (!state.inBookingFlow() && wantsBooking(text))) {
-            return startBooking(clinic);
+            return startBooking(clinic, patientId);
         }
         // At the date step any typed text is read as a date; unreadable input re-prompts instead of handing off.
         if (state == State.AWAITING_DATE && in.kind() == Kind.TEXT) {
-            return onTypedDate(clinic, ctx, text);
+            return onTypedDate(clinic, patientId, ctx, text);
         }
         // Input outside the template flow (unrecognised free text or unsupported media) goes to a human.
         // Template button taps continue below, so stale or invalid buttons still re-prompt.
@@ -186,9 +197,9 @@ public class ConversationService {
         }
 
         return switch (state) {
-            case AWAITING_DOCTOR -> onDoctor(clinic, ctx, id);
-            case AWAITING_DATE -> onDate(clinic, ctx, id);
-            case AWAITING_WINDOW -> onWindow(clinic, ctx, id);
+            case AWAITING_DOCTOR -> onDoctor(clinic, patientId, ctx, id);
+            case AWAITING_DATE -> onDate(clinic, patientId, ctx, id);
+            case AWAITING_WINDOW -> onWindow(clinic, patientId, ctx, id);
             case AWAITING_CONFIRM -> onConfirm(clinic, patientId, ctx, id);
             default -> toMenu(clinic);
         };
@@ -196,18 +207,41 @@ public class ConversationService {
 
     // ------------------------------------------------------------------ state handlers
 
-    private Step onDoctor(Clinic clinic, SessionContext ctx, String id) {
+    private Step onDoctor(Clinic clinic, UUID patientId, SessionContext ctx, String id) {
         Optional<UUID> docId = uuidAfter(id, "doc_");
         if (docId.isPresent()) {
-            Optional<Doctor> doctor = clinics.findDoctor(clinic.id(), docId.get());
-            if (doctor.isPresent()) {
-                return toDate(clinic, ctx.withDoctor(doctor.get().id()).withDate(null).withWindow(null), doctor.get());
+            if (ctx.rescheduleAppointmentId() != null) {
+                // Rescheduling: only the original doctor or a same-specialization
+                // alternative may be chosen, and the original must still be
+                // awaiting reschedule — a stale doc_ tap changes nothing.
+                Optional<ReschedulableAppointment> appt = rescheduleAppointment(clinic, patientId, ctx);
+                if (appt.isEmpty()) {
+                    return staleReschedule(clinic);
+                }
+                Optional<Doctor> chosen = rescheduleChoices(clinic, appt.get()).stream()
+                        .filter(d -> d.id().equals(docId.get()))
+                        .findFirst();
+                if (chosen.isPresent()) {
+                    return toDate(clinic, patientId,
+                            ctx.withDoctor(chosen.get().id()).withDate(null).withWindow(null),
+                            chosen.get(), null);
+                }
+            } else {
+                Optional<Doctor> doctor = clinics.findDoctor(clinic.id(), docId.get());
+                if (doctor.isPresent()) {
+                    return toDate(clinic, patientId,
+                            ctx.withDoctor(doctor.get().id()).withDate(null).withWindow(null),
+                            doctor.get(), null);
+                }
             }
         }
-        return reprompt(clinic, State.AWAITING_DOCTOR, ctx, Replies.pickFromOptions());
+        return reprompt(clinic, patientId, State.AWAITING_DOCTOR, ctx, Replies.pickFromOptions());
     }
 
-    private Step onDate(Clinic clinic, SessionContext ctx, String id) {
+    private Step onDate(Clinic clinic, UUID patientId, SessionContext ctx, String id) {
+        if (id.equals("change_doctor") && ctx.rescheduleAppointmentId() != null) {
+            return showRescheduleDoctors(clinic, patientId, ctx);
+        }
         LocalDate today = LocalDate.now(clinic.zone());
         Optional<LocalDate> date = switch (id) {
             // date_today / date_tomorrow come from date messages sent before the date list existed
@@ -216,29 +250,29 @@ public class ConversationService {
             default -> id.startsWith("date_") ? parseDate(id.substring("date_".length())) : Optional.empty();
         };
         if (date.isEmpty()) {
-            return reprompt(clinic, State.AWAITING_DATE, ctx, Replies.pickFromOptions());
+            return reprompt(clinic, patientId, State.AWAITING_DATE, ctx, Replies.pickFromOptions());
         }
-        return toWindowsIfBookable(clinic, ctx, date.get());
+        return toWindowsIfBookable(clinic, patientId, ctx, date.get());
     }
 
-    private Step onTypedDate(Clinic clinic, SessionContext ctx, String text) {
+    private Step onTypedDate(Clinic clinic, UUID patientId, SessionContext ctx, String text) {
         Optional<LocalDate> date = DateInput.parse(text, LocalDate.now(clinic.zone()));
         if (date.isEmpty()) {
-            return reprompt(clinic, State.AWAITING_DATE, ctx, Replies.dateNotUnderstood());
+            return reprompt(clinic, patientId, State.AWAITING_DATE, ctx, Replies.dateNotUnderstood());
         }
-        return toWindowsIfBookable(clinic, ctx, date.get());
+        return toWindowsIfBookable(clinic, patientId, ctx, date.get());
     }
 
-    private Step toWindowsIfBookable(Clinic clinic, SessionContext ctx, LocalDate date) {
+    private Step toWindowsIfBookable(Clinic clinic, UUID patientId, SessionContext ctx, LocalDate date) {
         LocalDate today = LocalDate.now(clinic.zone());
         LocalDate last = today.plusDays(BOOKING_DAYS - 1L);
         if (date.isBefore(today) || date.isAfter(last)) {
-            return reprompt(clinic, State.AWAITING_DATE, ctx, Replies.dateOutOfRange(today, last));
+            return reprompt(clinic, patientId, State.AWAITING_DATE, ctx, Replies.dateOutOfRange(today, last));
         }
-        return toWindows(clinic, ctx.withDate(date.toString()).withWindow(null));
+        return toWindows(clinic, patientId, ctx.withDate(date.toString()).withWindow(null));
     }
 
-    private Step onWindow(Clinic clinic, SessionContext ctx, String id) {
+    private Step onWindow(Clinic clinic, UUID patientId, SessionContext ctx, String id) {
         Optional<UUID> winId = uuidAfter(id, "win_");
         if (winId.isPresent()) {
             Optional<SlotWindow> window = booking.findWindow(clinic.id(), winId.get());
@@ -250,23 +284,55 @@ public class ConversationService {
                 return toConfirm(clinic, ctx.withWindow(window.get().id().toString()), window.get());
             }
             if (matchesContext) { // The window became full during processing
-                return toWindows(clinic, ctx.withWindow(null)).withPrefix(Replies.windowFull());
+                return toWindows(clinic, patientId, ctx.withWindow(null)).withPrefix(
+                        ctx.rescheduleAppointmentId() != null
+                                ? Replies.rescheduleWindowFull() : Replies.windowFull());
             }
         }
-        return reprompt(clinic, State.AWAITING_WINDOW, ctx, Replies.pickFromOptions());
+        return reprompt(clinic, patientId, State.AWAITING_WINDOW, ctx, Replies.pickFromOptions());
     }
 
     private Step onConfirm(Clinic clinic, UUID patientId, SessionContext ctx, String id) {
         if (id.equals("confirm_change")) {
-            return toWindows(clinic, ctx.withWindow(null));
+            return toWindows(clinic, patientId, ctx.withWindow(null));
         }
         if (id.equals("confirm_yes")) {
             Optional<UUID> doctorId = parseUuid(ctx.doctorId());
             Optional<UUID> windowId = parseUuid(ctx.windowId());
             if (doctorId.isEmpty() || windowId.isEmpty()) {
-                return startBooking(clinic);
+                // A reschedule with a broken context re-enters from the original
+                // appointment instead of silently becoming a fresh booking.
+                return ctx.rescheduleAppointmentId() != null
+                        ? parseUuid(ctx.rescheduleAppointmentId())
+                                .map(apptId -> startReschedule(clinic, patientId, apptId))
+                                .orElseGet(() -> staleReschedule(clinic))
+                        : startBooking(clinic, patientId);
             }
             String doctorName = clinics.findDoctor(clinic.id(), doctorId.get()).map(Doctor::name).orElse("Doctor");
+
+            if (ctx.rescheduleAppointmentId() != null) {
+                Optional<UUID> originalId = parseUuid(ctx.rescheduleAppointmentId());
+                if (originalId.isEmpty()) {
+                    return staleReschedule(clinic);
+                }
+                BookingService.RescheduleResult result = bookingService.reschedule(
+                        clinic.id(), patientId, originalId.get(), doctorId.get(), windowId.get(), doctorName);
+                return switch (result) {
+                    case BookingService.Rescheduled r ->
+                            Step.of(State.BOOKED_EXPECTED, SessionContext.empty(),
+                                    Replies.rescheduled(r.booked()));
+                    // Replacement unavailable: the original appointment is
+                    // unchanged and stays in the context, so choose again.
+                    case BookingService.Full f ->
+                            toWindows(clinic, patientId, ctx.withWindow(null))
+                                    .withPrefix(Replies.rescheduleWindowFull());
+                    case BookingService.AlreadyBooked a ->
+                            toDateFromContext(clinic, patientId, ctx.withDate(null).withWindow(null))
+                                    .withPrefix(Replies.rescheduleAlreadyBooked());
+                    case BookingService.Stale s -> staleReschedule(clinic);
+                };
+            }
+
             BookingService.Result result =
                     bookingService.book(clinic.id(), patientId, doctorId.get(), windowId.get(), doctorName);
 
@@ -274,12 +340,12 @@ public class ConversationService {
                 case BookingService.Booked b ->
                         Step.of(State.BOOKED_EXPECTED, SessionContext.empty(), Replies.booked(b));
                 case BookingService.Full f ->
-                        toWindows(clinic, ctx.withWindow(null)).withPrefix(Replies.windowFull());
+                        toWindows(clinic, patientId, ctx.withWindow(null)).withPrefix(Replies.windowFull());
                 case BookingService.AlreadyBooked a ->
                         Step.of(State.BOOKED_EXPECTED, SessionContext.empty(), Replies.alreadyBooked());
             };
         }
-        return reprompt(clinic, State.AWAITING_CONFIRM, ctx, Replies.pickFromOptions());
+        return reprompt(clinic, patientId, State.AWAITING_CONFIRM, ctx, Replies.pickFromOptions());
     }
 
     // ------------------------------------------------------------------ step builders
@@ -294,37 +360,51 @@ public class ConversationService {
         return Step.of(State.HUMAN_HANDOFF, SessionContext.empty(), Replies.handoff());
     }
 
-    private Step startBooking(Clinic clinic) {
+    private Step startBooking(Clinic clinic, UUID patientId) {
         List<Doctor> doctors = clinics.findActiveDoctors(clinic.id());
         if (doctors.isEmpty()) {
             return Step.of(State.IDLE, SessionContext.empty(), Replies.noDoctors(), Replies.menu(clinic));
         }
         if (doctors.size() == 1) { // Skip the doctor prompt when only one doctor is available
             Doctor only = doctors.get(0);
-            return toDate(clinic, SessionContext.empty().withDoctor(only.id()), only);
+            return toDate(clinic, patientId, SessionContext.empty().withDoctor(only.id()), only, null);
         }
         return Step.of(State.AWAITING_DOCTOR, SessionContext.empty(), Replies.doctorList(doctors));
     }
 
-    private Step toDate(Clinic clinic, SessionContext ctx, Doctor doctor) {
-        return Step.of(State.AWAITING_DATE, ctx, Replies.dateChoice(doctor.name(), bookableDates(clinic), null));
+    private Step toDate(Clinic clinic, UUID patientId, SessionContext ctx, Doctor doctor, String intro) {
+        String effectiveIntro = intro != null ? intro
+                : ctx.rescheduleAppointmentId() != null ? Replies.rescheduleLine() : null;
+        return Step.of(State.AWAITING_DATE, ctx,
+                Replies.dateChoice(doctor.name(), bookableDates(clinic), effectiveIntro,
+                        hasRescheduleAlternatives(clinic, patientId, ctx)));
     }
 
-    private Step toDateFromContext(Clinic clinic, SessionContext ctx) {
+    private Step toDateFromContext(Clinic clinic, UUID patientId, SessionContext ctx) {
         Optional<Doctor> doctor = parseUuid(ctx.doctorId()).flatMap(d -> clinics.findDoctor(clinic.id(), d));
-        return doctor.isPresent() ? toDate(clinic, ctx, doctor.get()) : startBooking(clinic);
+        if (doctor.isPresent()) {
+            return toDate(clinic, patientId, ctx, doctor.get(), null);
+        }
+        // A reschedule whose doctor went inactive mid-flow offers the
+        // same-specialization alternatives instead of dropping the original.
+        return ctx.rescheduleAppointmentId() != null
+                ? showRescheduleDoctors(clinic, patientId, ctx)
+                : startBooking(clinic, patientId);
     }
 
-    private Step toWindows(Clinic clinic, SessionContext ctx) {
+    private Step toWindows(Clinic clinic, UUID patientId, SessionContext ctx) {
         Optional<Doctor> doctor = parseUuid(ctx.doctorId()).flatMap(d -> clinics.findDoctor(clinic.id(), d));
         if (doctor.isEmpty() || ctx.date() == null) {
-            return startBooking(clinic);
+            return ctx.rescheduleAppointmentId() != null
+                    ? toDateFromContext(clinic, patientId, ctx.withWindow(null))
+                    : startBooking(clinic, patientId);
         }
         LocalDate date = LocalDate.parse(ctx.date());
         List<SlotWindow> open = openWindows(clinic, doctor.get().id(), date);
         if (open.isEmpty()) {
             return Step.of(State.AWAITING_DATE, ctx.withDate(null).withWindow(null),
-                    Replies.dateChoice(doctor.get().name(), bookableDates(clinic), Replies.noSlotsLine(date)));
+                    Replies.dateChoice(doctor.get().name(), bookableDates(clinic),
+                            Replies.noSlotsLine(date), hasRescheduleAlternatives(clinic, patientId, ctx)));
         }
         return Step.of(State.AWAITING_WINDOW, ctx.withWindow(null),
                 Replies.windowList(doctor.get().name(), date, open));
@@ -333,25 +413,128 @@ public class ConversationService {
     private Step toConfirm(Clinic clinic, SessionContext ctx, SlotWindow window) {
         String doctorName = clinics.findDoctor(clinic.id(), window.doctorId()).map(Doctor::name).orElse("Doctor");
         return Step.of(State.AWAITING_CONFIRM, ctx,
-                Replies.confirm(doctorName, window.date(), window.start(), window.end()));
+                Replies.confirm(doctorName, window.date(), window.start(), window.end(),
+                        ctx.rescheduleAppointmentId() != null));
     }
 
     /** Rebuild the current state prompt after invalid input. */
-    private Step promptFor(Clinic clinic, State state, SessionContext ctx) {
+    private Step promptFor(Clinic clinic, UUID patientId, State state, SessionContext ctx) {
         return switch (state) {
-            case AWAITING_DOCTOR -> startBooking(clinic);
-            case AWAITING_DATE -> toDateFromContext(clinic, ctx);
-            case AWAITING_WINDOW -> toWindows(clinic, ctx);
+            case AWAITING_DOCTOR -> ctx.rescheduleAppointmentId() != null
+                    ? showRescheduleDoctors(clinic, patientId, ctx)
+                    : startBooking(clinic, patientId);
+            case AWAITING_DATE -> toDateFromContext(clinic, patientId, ctx);
+            case AWAITING_WINDOW -> toWindows(clinic, patientId, ctx);
             case AWAITING_CONFIRM -> parseUuid(ctx.windowId())
                     .flatMap(w -> booking.findWindow(clinic.id(), w))
                     .map(w -> toConfirm(clinic, ctx, w))
-                    .orElseGet(() -> toWindows(clinic, ctx.withWindow(null)));
+                    .orElseGet(() -> toWindows(clinic, patientId, ctx.withWindow(null)));
             default -> toMenu(clinic);
         };
     }
 
-    private Step reprompt(Clinic clinic, State state, SessionContext ctx, OutMsg prefix) {
-        return promptFor(clinic, state, ctx).withPrefix(prefix);
+    private Step reprompt(Clinic clinic, UUID patientId, State state, SessionContext ctx, OutMsg prefix) {
+        return promptFor(clinic, patientId, state, ctx).withPrefix(prefix);
+    }
+
+    // ------------------------------------------------------------------ reschedule (issue #17)
+
+    private Step startReschedule(Clinic clinic, UUID patientId, String id) {
+        return uuidAfter(id, "resched_")
+                .map(apptId -> startReschedule(clinic, patientId, apptId))
+                .orElseGet(() -> staleReschedule(clinic));
+    }
+
+    /**
+     * Enter the booking flow for an affected appointment: original doctor
+     * preselected straight to the date step, with same-specialization
+     * alternatives behind the change_doctor row where supported. A stale or
+     * duplicate tap (not RESCHEDULE_REQUIRED for this patient/clinic) changes
+     * nothing and gets a clear reply plus the menu. The original appointment
+     * is not touched here at all — only confirm swaps it, atomically.
+     */
+    private Step startReschedule(Clinic clinic, UUID patientId, UUID appointmentId) {
+        Optional<ReschedulableAppointment> appt =
+                booking.findRescheduleRequired(clinic.id(), patientId, appointmentId);
+        if (appt.isEmpty()) {
+            return staleReschedule(clinic);
+        }
+        List<Doctor> choices = rescheduleChoices(clinic, appt.get());
+        if (choices.isEmpty()) {
+            return Step.of(State.IDLE, SessionContext.empty(),
+                    Replies.rescheduleUnavailable(), Replies.menu(clinic));
+        }
+        SessionContext ctx = SessionContext.empty().withRescheduleAppointment(appt.get().id());
+        Doctor first = choices.get(0);
+        if (first.id().equals(appt.get().doctorId())) {
+            return toDate(clinic, patientId, ctx.withDoctor(first.id()), first, null);
+        }
+        if (choices.size() == 1) { // Original doctor inactive: preselect the one alternative.
+            return toDate(clinic, patientId, ctx.withDoctor(first.id()), first,
+                    Replies.rescheduleWithAlternativeLine(appt.get().doctorName(), first.name()));
+        }
+        return Step.of(State.AWAITING_DOCTOR, ctx,
+                Replies.rescheduleDoctorList(choices, appt.get().doctorId()));
+    }
+
+    /** Doctor choice while rescheduling: original doctor plus same-specialization alternatives. */
+    private Step showRescheduleDoctors(Clinic clinic, UUID patientId, SessionContext ctx) {
+        Optional<ReschedulableAppointment> appt = rescheduleAppointment(clinic, patientId, ctx);
+        if (appt.isEmpty()) {
+            return staleReschedule(clinic);
+        }
+        List<Doctor> choices = rescheduleChoices(clinic, appt.get());
+        if (choices.isEmpty()) {
+            return Step.of(State.IDLE, SessionContext.empty(),
+                    Replies.rescheduleUnavailable(), Replies.menu(clinic));
+        }
+        if (choices.size() == 1) {
+            Doctor only = choices.get(0);
+            return toDate(clinic, patientId,
+                    ctx.withDoctor(only.id()).withDate(null).withWindow(null), only, null)
+                    .withPrefix(Replies.noAlternativeDoctors());
+        }
+        return Step.of(State.AWAITING_DOCTOR, ctx.withDate(null).withWindow(null),
+                Replies.rescheduleDoctorList(choices, appt.get().doctorId()));
+    }
+
+    private Step staleReschedule(Clinic clinic) {
+        return Step.of(State.IDLE, SessionContext.empty(),
+                Replies.rescheduleGone(), Replies.menu(clinic));
+    }
+
+    /** The original appointment named by the context, if it still awaits reschedule. */
+    private Optional<ReschedulableAppointment> rescheduleAppointment(Clinic clinic, UUID patientId,
+                                                                     SessionContext ctx) {
+        return parseUuid(ctx.rescheduleAppointmentId())
+                .flatMap(apptId -> booking.findRescheduleRequired(clinic.id(), patientId, apptId));
+    }
+
+    /**
+     * Doctors the patient may move to: the original doctor first when still
+     * active, then active same-specialization alternatives (specialization
+     * match is case-insensitive; a blank specialization supports no
+     * alternatives).
+     */
+    private List<Doctor> rescheduleChoices(Clinic clinic, ReschedulableAppointment appt) {
+        List<Doctor> active = clinics.findActiveDoctors(clinic.id());
+        List<Doctor> choices = new ArrayList<>();
+        active.stream().filter(d -> d.id().equals(appt.doctorId())).findFirst().ifPresent(choices::add);
+        if (appt.specialization() != null && !appt.specialization().isBlank()) {
+            active.stream()
+                    .filter(d -> !d.id().equals(appt.doctorId()))
+                    .filter(d -> d.specialization() != null
+                            && d.specialization().trim().equalsIgnoreCase(appt.specialization().trim()))
+                    .forEach(choices::add);
+        }
+        return choices;
+    }
+
+    private boolean hasRescheduleAlternatives(Clinic clinic, UUID patientId, SessionContext ctx) {
+        return ctx.rescheduleAppointmentId() != null
+                && rescheduleAppointment(clinic, patientId, ctx)
+                        .map(appt -> rescheduleChoices(clinic, appt).size() > 1)
+                        .orElse(false);
     }
 
     // ------------------------------------------------------------------ my appointments / cancel

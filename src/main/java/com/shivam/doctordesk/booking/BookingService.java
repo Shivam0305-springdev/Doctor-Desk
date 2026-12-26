@@ -20,14 +20,32 @@ public class BookingService {
     public sealed interface Result permits Booked, Full, AlreadyBooked {
     }
 
+    /**
+     * Outcome of moving an affected appointment (issue #17). {@link Full} and
+     * {@link AlreadyBooked} mean the replacement could not be booked and the
+     * original appointment is untouched, so the patient can choose again;
+     * {@link Stale} means the original is no longer
+     * {@code RESCHEDULE_REQUIRED} for this patient/clinic (already rescheduled,
+     * cancelled, completed, or not theirs) and nothing was changed.
+     */
+    public sealed interface RescheduleResult permits Rescheduled, Full, AlreadyBooked, Stale {
+    }
+
     public record Booked(UUID appointmentId, int queuePosition, String expectedNote,
                          LocalDate date, LocalTime start, LocalTime end, String doctorName) implements Result {
     }
 
-    public record Full() implements Result {
+    /** Replacement booked and original cancelled, in one transaction. */
+    public record Rescheduled(Booked booked) implements RescheduleResult {
     }
 
-    public record AlreadyBooked() implements Result {
+    public record Full() implements Result, RescheduleResult {
+    }
+
+    public record AlreadyBooked() implements Result, RescheduleResult {
+    }
+
+    public record Stale() implements RescheduleResult {
     }
 
     private final BookingRepository booking;
@@ -51,8 +69,65 @@ public class BookingService {
         if (taken.isEmpty()) {
             return new Full();
         }
-        Taken t = taken.get();
+        return insertBooked(clinicId, patientId, doctorId, windowId, doctorName, taken.get());
+    }
 
+    /**
+     * Move an affected ({@code RESCHEDULE_REQUIRED}) appointment to a new
+     * window without ever risking the existing booking (issue #17).
+     *
+     * <p>One transaction, in this order: lock the original appointment row
+     * (status-, patient- and clinic-guarded, so a stale or duplicate action
+     * matches nothing and returns {@link Stale}); validate the replacement
+     * window and take its seat atomically (a full/unavailable window or an
+     * existing same-day appointment returns before any write, leaving the
+     * original appointment and its seat unchanged); only then cancel the
+     * original and return its old seat; finally insert the replacement. If
+     * the insert fails, the transaction rolls the seat, the cancellation and
+     * the seat return back with it, so the patient keeps the original
+     * appointment. The original is therefore never cancelled for a
+     * replacement that did not book, and on success the replacement booking
+     * and the old seat's return commit together.
+     */
+    @Transactional
+    public RescheduleResult reschedule(UUID clinicId, UUID patientId, UUID originalAppointmentId,
+                                       UUID doctorId, UUID windowId, String doctorName) {
+        Optional<UUID> originalWindowId =
+                booking.lockRescheduleRequiredWindow(clinicId, patientId, originalAppointmentId);
+        if (originalWindowId.isEmpty()) {
+            return new Stale(); // Already rescheduled/cancelled/completed, or not this patient's.
+        }
+
+        Optional<SlotWindow> window = booking.findWindow(clinicId, windowId);
+        if (window.isEmpty() || !window.get().doctorId().equals(doctorId) || !window.get().acceptsBookings()) {
+            return new Full(); // Replacement unavailable; the original stays exactly as it was.
+        }
+        if (booking.hasActiveAppointment(patientId, doctorId, window.get().date())) {
+            return new AlreadyBooked();
+        }
+
+        // Atomic: capacity check and increment in one UPDATE. Until a seat is
+        // secured the original appointment is not touched.
+        Optional<Taken> taken = booking.takeSeat(clinicId, doctorId, windowId);
+        if (taken.isEmpty()) {
+            return new Full();
+        }
+
+        if (!booking.cancelRescheduleRequired(clinicId, patientId, originalAppointmentId,
+                originalWindowId.get())) {
+            // Defensive: the row lock above makes this unreachable in one
+            // transaction, but if the guarded cancel matched nothing, hand the
+            // replacement seat back and report stale instead of double-booking.
+            booking.releaseSeat(windowId);
+            return new Stale();
+        }
+
+        Booked booked = insertBooked(clinicId, patientId, doctorId, windowId, doctorName, taken.get());
+        return new Rescheduled(booked);
+    }
+
+    private Booked insertBooked(UUID clinicId, UUID patientId, UUID doctorId, UUID windowId,
+                                String doctorName, Taken t) {
         int queuePosition = t.bookedCount();
         long windowMins = Duration.between(t.start(), t.end()).toMinutes();
         long perPatient = Math.max(1, windowMins / Math.max(1, t.capacity()));

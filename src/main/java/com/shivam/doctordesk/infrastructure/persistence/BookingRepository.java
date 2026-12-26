@@ -53,6 +53,16 @@ public class BookingRepository {
         }
     }
 
+    /**
+     * An affected appointment the patient may still move (issue #17): carries
+     * the original doctor (preselected in the reschedule flow) and its
+     * specialization (for same-specialization alternatives).
+     */
+    public record ReschedulableAppointment(UUID id, UUID doctorId, String doctorName,
+                                           String specialization, LocalDate date,
+                                           LocalTime start, LocalTime end) {
+    }
+
     private static final String ACTIVE_STATUSES =
             " ('" + AppointmentStatus.BOOKED_EXPECTED + "','" + AppointmentStatus.CONFIRMED + "') ";
 
@@ -65,6 +75,13 @@ public class BookingRepository {
     private static final String CANCELLABLE_STATUSES =
             " ('" + AppointmentStatus.BOOKED_EXPECTED + "','" + AppointmentStatus.CONFIRMED
                     + "','" + AppointmentStatus.RESCHEDULE_REQUIRED + "') ";
+
+    /**
+     * Only an affected appointment may be rescheduled from the unavailability
+     * notice (issue #17); every other status is a stale/duplicate action.
+     */
+    private static final String RESCHEDULE_REQUIRED_STATUS =
+            " '" + AppointmentStatus.RESCHEDULE_REQUIRED + "' ";
 
     /** A window takes bookings only when active, available, and in AVAILABLE status (migration V5). */
     private static final String BOOKABLE_WINDOW =
@@ -123,21 +140,36 @@ public class BookingRepository {
     }
 
     /**
-     * Atomic seat lock: capacity check and increment occur in one UPDATE to prevent double booking.
-     * Row na mile (window full/inactive/unavailable/galat) to Optional.empty().
+     * Atomic seat lock: capacity check and increment occur in one UPDATE to
+     * prevent double booking; a full/inactive/unavailable/wrong-doctor window
+     * matches no row and returns {@code Optional.empty()}. The follow-up
+     * SELECT reads the row this transaction's UPDATE just locked and
+     * incremented, so the queue position is exactly the post-increment count.
+     * Written without a Postgres {@code RETURNING} clause (like
+     * {@link #cancel}) so the H2 test suite exercises this exact SQL,
+     * including the atomic reschedule of issue #17.
      */
     public Optional<Taken> takeSeat(UUID clinicId, UUID doctorId, UUID windowId) {
-        return jdbc.sql("""
+        int updated = jdbc.sql("""
                         UPDATE t_slot_windows
                         SET booked_count = booked_count + 1, version = version + 1, updated_at = NOW()
                         WHERE id = :w AND clinic_id = :c AND doctor_id = :d
                           AND """ + BOOKABLE_WINDOW + """
                           AND booked_count < capacity
-                        RETURNING booked_count, capacity, slot_date, start_time, end_time
                         """)
                 .param("w", windowId)
                 .param("c", clinicId)
                 .param("d", doctorId)
+                .update();
+        if (updated == 0) {
+            return Optional.empty();
+        }
+        return jdbc.sql("""
+                        SELECT booked_count, capacity, slot_date, start_time, end_time
+                        FROM t_slot_windows
+                        WHERE id = :w
+                        """)
+                .param("w", windowId)
                 .query((rs, i) -> new Taken(
                         rs.getInt("booked_count"),
                         rs.getInt("capacity"),
@@ -166,12 +198,16 @@ public class BookingRepository {
 
     public UUID insertAppointment(UUID clinicId, UUID doctorId, UUID patientId, UUID windowId,
                                   int queuePosition, String expectedNote) {
-        return jdbc.sql("""
+        // Id generated here instead of RETURNING the database default, so the
+        // H2 test suite exercises this exact SQL (see takeSeat).
+        UUID id = UUID.randomUUID();
+        jdbc.sql("""
                         INSERT INTO t_appointment_master
-                            (clinic_id, doctor_id, patient_id, slot_window_id, queue_position, expected_time_note, status)
-                        VALUES (:c, :d, :p, :w, :q, :n, :status)
-                        RETURNING id
+                            (id, clinic_id, doctor_id, patient_id, slot_window_id, queue_position,
+                             expected_time_note, status)
+                        VALUES (:id, :c, :d, :p, :w, :q, :n, :status)
                         """)
+                .param("id", id)
                 .param("c", clinicId)
                 .param("d", doctorId)
                 .param("p", patientId)
@@ -179,8 +215,8 @@ public class BookingRepository {
                 .param("q", queuePosition)
                 .param("n", expectedNote)
                 .param("status", AppointmentStatus.BOOKED_EXPECTED.name())
-                .query(UUID.class)
-                .single();
+                .update();
+        return id;
     }
 
     public List<AppointmentView> upcomingForPatient(UUID clinicId, UUID patientId, LocalDate today) {
@@ -207,6 +243,110 @@ public class BookingRepository {
                 .param("p", patientId)
                 .query(BookingRepository::mapAppointment)
                 .optional();
+    }
+
+    /**
+     * The patient's affected appointment, if it may still be rescheduled
+     * (issue #17). Empty for a stale/duplicate {@code resched_<id>} tap:
+     * already rescheduled or cancelled, completed, no-show, overflow-review,
+     * still merely booked, another patient's, another clinic's, or unknown.
+     */
+    public Optional<ReschedulableAppointment> findRescheduleRequired(UUID clinicId, UUID patientId,
+                                                                     UUID appointmentId) {
+        return jdbc.sql("""
+                        SELECT a.id, a.doctor_id, d.name AS doctor_name, d.specialization,
+                               w.slot_date, w.start_time, w.end_time
+                        FROM t_appointment_master a
+                        JOIN t_slot_windows w ON w.id = a.slot_window_id
+                        JOIN t_doctor_master d ON d.id = a.doctor_id
+                        WHERE a.id = :a AND a.clinic_id = :c AND a.patient_id = :p
+                          AND a.status = """ + RESCHEDULE_REQUIRED_STATUS)
+                .param("a", appointmentId)
+                .param("c", clinicId)
+                .param("p", patientId)
+                .query((rs, i) -> new ReschedulableAppointment(
+                        rs.getObject("id", UUID.class),
+                        rs.getObject("doctor_id", UUID.class),
+                        rs.getString("doctor_name"),
+                        rs.getString("specialization"),
+                        rs.getObject("slot_date", LocalDate.class),
+                        rs.getObject("start_time", LocalTime.class),
+                        rs.getObject("end_time", LocalTime.class)))
+                .optional();
+    }
+
+    /**
+     * Lock the affected appointment row for the reschedule transaction and
+     * return the window holding its seat (issue #17). Empty when the
+     * appointment is no longer {@code RESCHEDULE_REQUIRED} for this
+     * patient/clinic, so the caller rejects the stale action before booking
+     * anything. The lock is held until the caller's transaction ends, which
+     * is what makes the replacement booking and the original cancellation
+     * atomic against a concurrent cancel/reschedule of the same appointment.
+     */
+    public Optional<UUID> lockRescheduleRequiredWindow(UUID clinicId, UUID patientId, UUID appointmentId) {
+        return jdbc.sql("""
+                        SELECT slot_window_id
+                        FROM t_appointment_master
+                        WHERE id = :a AND clinic_id = :c AND patient_id = :p
+                          AND status = """ + RESCHEDULE_REQUIRED_STATUS + """
+                        FOR UPDATE
+                        """)
+                .param("a", appointmentId)
+                .param("c", clinicId)
+                .param("p", patientId)
+                .query(UUID.class)
+                .optional();
+    }
+
+    /**
+     * Cancel the locked affected appointment and return its seat exactly
+     * once (issue #17). The status guard is the exactly-once mechanism, as in
+     * {@link #cancel}: the seat is decremented only when this call's UPDATE
+     * actually moves the appointment from {@code RESCHEDULE_REQUIRED} to
+     * {@code CANCELLED}; a duplicate/stale action matches no row, changes
+     * nothing, and returns {@code false}. Called by the reschedule service
+     * only after the replacement seat has been taken, inside the same
+     * transaction, so both commit or both roll back.
+     */
+    public boolean cancelRescheduleRequired(UUID clinicId, UUID patientId, UUID appointmentId,
+                                            UUID originalWindowId) {
+        int updated = jdbc.sql("""
+                        UPDATE t_appointment_master
+                        SET status = :cancelled, updated_at = NOW()
+                        WHERE id = :a AND clinic_id = :c AND patient_id = :p
+                          AND slot_window_id = :w
+                          AND status = """ + RESCHEDULE_REQUIRED_STATUS)
+                .param("cancelled", AppointmentStatus.CANCELLED.name())
+                .param("a", appointmentId)
+                .param("c", clinicId)
+                .param("p", patientId)
+                .param("w", originalWindowId)
+                .update();
+        if (updated == 0) {
+            return false;
+        }
+        returnSeat(originalWindowId);
+        return true;
+    }
+
+    /**
+     * Hand a seat taken by {@link #takeSeat} back to its window. Used by the
+     * reschedule flow when the original appointment turns out stale after the
+     * replacement seat was taken, so no seat is leaked.
+     */
+    public void releaseSeat(UUID windowId) {
+        returnSeat(windowId);
+    }
+
+    private void returnSeat(UUID windowId) {
+        jdbc.sql("""
+                        UPDATE t_slot_windows
+                        SET booked_count = GREATEST(booked_count - 1, 0), version = version + 1, updated_at = NOW()
+                        WHERE id = :w
+                        """)
+                .param("w", windowId)
+                .update();
     }
 
     /**
@@ -253,13 +393,7 @@ public class BookingRepository {
             return false; // Lost a race with another cancellation; seat already returned there.
         }
 
-        jdbc.sql("""
-                        UPDATE t_slot_windows
-                        SET booked_count = GREATEST(booked_count - 1, 0), version = version + 1, updated_at = NOW()
-                        WHERE id = :w
-                        """)
-                .param("w", windowId.get())
-                .update();
+        returnSeat(windowId.get());
         return true;
     }
 
