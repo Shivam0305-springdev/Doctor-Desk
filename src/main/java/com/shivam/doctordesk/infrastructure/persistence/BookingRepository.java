@@ -12,13 +12,29 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.shivam.doctordesk.booking.AppointmentStatus;
+import com.shivam.doctordesk.booking.SlotWindowStatus;
+
 @Repository
 public class BookingRepository {
 
     public record SlotWindow(UUID id, UUID doctorId, LocalDate date, String code,
-                             LocalTime start, LocalTime end, int capacity, int booked) {
+                             LocalTime start, LocalTime end, int capacity, int booked,
+                             boolean available, SlotWindowStatus status) {
+
+        /** Compatibility constructor: windows are available unless stated otherwise. */
+        public SlotWindow(UUID id, UUID doctorId, LocalDate date, String code,
+                          LocalTime start, LocalTime end, int capacity, int booked) {
+            this(id, doctorId, date, code, start, end, capacity, booked, true, SlotWindowStatus.AVAILABLE);
+        }
+
         public int seatsLeft() {
             return capacity - booked;
+        }
+
+        /** True when the window may take new bookings (seat capacity is checked separately). */
+        public boolean acceptsBookings() {
+            return available && status != null && status.isAvailable();
         }
     }
 
@@ -27,10 +43,22 @@ public class BookingRepository {
     }
 
     public record AppointmentView(UUID id, String doctorName, LocalDate date, LocalTime start, LocalTime end,
-                                  int queuePosition, String expectedNote) {
+                                  int queuePosition, String expectedNote, AppointmentStatus status) {
+
+        /** Compatibility constructor for views of active appointments. */
+        public AppointmentView(UUID id, String doctorName, LocalDate date, LocalTime start, LocalTime end,
+                               int queuePosition, String expectedNote) {
+            this(id, doctorName, date, start, end, queuePosition, expectedNote,
+                    AppointmentStatus.BOOKED_EXPECTED);
+        }
     }
 
-    private static final String ACTIVE_STATUSES = " ('BOOKED_EXPECTED','CONFIRMED') ";
+    private static final String ACTIVE_STATUSES =
+            " ('" + AppointmentStatus.BOOKED_EXPECTED + "','" + AppointmentStatus.CONFIRMED + "') ";
+
+    /** A window takes bookings only when active, available, and in AVAILABLE status (migration V5). */
+    private static final String BOOKABLE_WINDOW =
+            " is_active = TRUE AND is_available = TRUE AND status = 'AVAILABLE' ";
 
     private final JdbcClient jdbc;
 
@@ -57,10 +85,12 @@ public class BookingRepository {
 
     public List<SlotWindow> findOpenWindows(UUID clinicId, UUID doctorId, LocalDate date) {
         return jdbc.sql("""
-                        SELECT id, doctor_id, slot_date, window_code, start_time, end_time, capacity, booked_count
+                        SELECT id, doctor_id, slot_date, window_code, start_time, end_time, capacity, booked_count,
+                               is_available, status
                         FROM t_slot_windows
                         WHERE clinic_id = :c AND doctor_id = :d AND slot_date = :date
-                          AND is_active = TRUE AND booked_count < capacity
+                          AND """ + BOOKABLE_WINDOW + """
+                          AND booked_count < capacity
                         ORDER BY start_time
                         """)
                 .param("c", clinicId)
@@ -72,10 +102,10 @@ public class BookingRepository {
 
     public Optional<SlotWindow> findWindow(UUID clinicId, UUID windowId) {
         return jdbc.sql("""
-                        SELECT id, doctor_id, slot_date, window_code, start_time, end_time, capacity, booked_count
+                        SELECT id, doctor_id, slot_date, window_code, start_time, end_time, capacity, booked_count,
+                               is_available, status
                         FROM t_slot_windows
-                        WHERE id = :w AND clinic_id = :c AND is_active = TRUE
-                        """)
+                        WHERE id = :w AND clinic_id = :c AND """ + BOOKABLE_WINDOW)
                 .param("w", windowId)
                 .param("c", clinicId)
                 .query(BookingRepository::mapWindow)
@@ -84,14 +114,15 @@ public class BookingRepository {
 
     /**
      * Atomic seat lock: capacity check and increment occur in one UPDATE to prevent double booking.
-     * Row na mile (window full/inactive/galat) to Optional.empty().
+     * Row na mile (window full/inactive/unavailable/galat) to Optional.empty().
      */
     public Optional<Taken> takeSeat(UUID clinicId, UUID doctorId, UUID windowId) {
         return jdbc.sql("""
                         UPDATE t_slot_windows
                         SET booked_count = booked_count + 1, version = version + 1, updated_at = NOW()
                         WHERE id = :w AND clinic_id = :c AND doctor_id = :d
-                          AND is_active = TRUE AND booked_count < capacity
+                          AND """ + BOOKABLE_WINDOW + """
+                          AND booked_count < capacity
                         RETURNING booked_count, capacity, slot_date, start_time, end_time
                         """)
                 .param("w", windowId)
@@ -128,7 +159,7 @@ public class BookingRepository {
         return jdbc.sql("""
                         INSERT INTO t_appointment_master
                             (clinic_id, doctor_id, patient_id, slot_window_id, queue_position, expected_time_note, status)
-                        VALUES (:c, :d, :p, :w, :q, :n, 'BOOKED_EXPECTED')
+                        VALUES (:c, :d, :p, :w, :q, :n, :status)
                         RETURNING id
                         """)
                 .param("c", clinicId)
@@ -137,6 +168,7 @@ public class BookingRepository {
                 .param("w", windowId)
                 .param("q", queuePosition)
                 .param("n", expectedNote)
+                .param("status", AppointmentStatus.BOOKED_EXPECTED.name())
                 .query(UUID.class)
                 .single();
     }
@@ -172,11 +204,12 @@ public class BookingRepository {
     public boolean cancel(UUID clinicId, UUID patientId, UUID appointmentId) {
         Optional<UUID> windowId = jdbc.sql("""
                         UPDATE t_appointment_master
-                        SET status = 'CANCELLED', updated_at = NOW()
+                        SET status = :cancelled, updated_at = NOW()
                         WHERE id = :a AND clinic_id = :c AND patient_id = :p
                           AND status IN """ + ACTIVE_STATUSES + """
                         RETURNING slot_window_id
                         """)
+                .param("cancelled", AppointmentStatus.CANCELLED.name())
                 .param("a", appointmentId)
                 .param("c", clinicId)
                 .param("p", patientId)
@@ -197,7 +230,7 @@ public class BookingRepository {
 
     private static final String APPT_SELECT = """
             SELECT a.id, d.name AS doctor_name, w.slot_date, w.start_time, w.end_time,
-                   a.queue_position, a.expected_time_note
+                   a.queue_position, a.expected_time_note, a.status
             FROM t_appointment_master a
             JOIN t_slot_windows w ON w.id = a.slot_window_id
             JOIN t_doctor_master d ON d.id = a.doctor_id
@@ -212,7 +245,9 @@ public class BookingRepository {
                 rs.getObject("start_time", LocalTime.class),
                 rs.getObject("end_time", LocalTime.class),
                 rs.getInt("capacity"),
-                rs.getInt("booked_count"));
+                rs.getInt("booked_count"),
+                rs.getBoolean("is_available"),
+                SlotWindowStatus.fromDb(rs.getString("status")));
     }
 
     private static AppointmentView mapAppointment(ResultSet rs, int rowNum) throws SQLException {
@@ -223,6 +258,7 @@ public class BookingRepository {
                 rs.getObject("start_time", LocalTime.class),
                 rs.getObject("end_time", LocalTime.class),
                 rs.getInt("queue_position"),
-                rs.getString("expected_time_note"));
+                rs.getString("expected_time_note"),
+                AppointmentStatus.fromDb(rs.getString("status")));
     }
 }
