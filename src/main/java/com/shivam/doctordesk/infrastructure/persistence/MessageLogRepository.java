@@ -34,10 +34,18 @@ public class MessageLogRepository {
         return n > 0;
     }
 
-    /** Optional.empty() means a message was already created with this idempotency key. */
+    /**
+     * Claims the outbound row for one send attempt. Optional.empty() means a
+     * non-failed message already exists with this idempotency key, so the
+     * caller must not send again. A previous attempt that FAILED is
+     * reclaimed (back to PENDING, error cleared) and its id returned, so a
+     * dispatch retry (issue #16) really re-sends instead of being blocked
+     * forever by its own earlier failure. The conditional update makes the
+     * reclaim atomic: two racing retries produce exactly one sender.
+     */
     public Optional<UUID> insertOutboundPending(UUID clinicId, UUID appointmentId, String toPhone,
                                                 String messageType, String idempotencyKey, String payloadJson) {
-        return jdbc.sql("""
+        Optional<UUID> inserted = jdbc.sql("""
                         INSERT INTO t_outbound_messages
                             (clinic_id, appointment_id, to_phone, message_type, idempotency_key, payload_json)
                         VALUES (:c, CAST(:a AS uuid), :to, :t, :k, CAST(:p AS jsonb))
@@ -50,6 +58,30 @@ public class MessageLogRepository {
                 .param("t", messageType)
                 .param("k", idempotencyKey)
                 .param("p", payloadJson)
+                .query(UUID.class)
+                .optional();
+        if (inserted.isPresent()) {
+            return inserted;
+        }
+        int reclaimed = jdbc.sql("""
+                        UPDATE t_outbound_messages
+                        SET status = 'PENDING', error_code = NULL, error_message = NULL,
+                            payload_json = CAST(:p AS jsonb), updated_at = NOW()
+                        WHERE clinic_id = :c AND idempotency_key = :k AND status = 'FAILED'
+                        """)
+                .param("c", clinicId)
+                .param("k", idempotencyKey)
+                .param("p", payloadJson)
+                .update();
+        if (reclaimed == 0) {
+            return Optional.empty();
+        }
+        return jdbc.sql("""
+                        SELECT id FROM t_outbound_messages
+                        WHERE clinic_id = :c AND idempotency_key = :k
+                        """)
+                .param("c", clinicId)
+                .param("k", idempotencyKey)
                 .query(UUID.class)
                 .optional();
     }

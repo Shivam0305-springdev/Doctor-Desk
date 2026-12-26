@@ -88,6 +88,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 | Duplicate inbound message deduplication | Implemented |
 | Outgoing text and interactive messages | Implemented |
 | Outgoing Utility template messages (`doctor_unavailable_reschedule_v1`) | Implemented in code; Meta template approval pending (see `docs/WHATSAPP_TEMPLATES.md`) |
+| Unavailability notification outbox (queued, rate-limited dispatch) | Implemented (issue #16) |
 | Conversation state machine | Implemented |
 | Doctors, slots, and appointments schema | Implemented |
 | Booking, cancellation, and atomic seat locking | Implemented |
@@ -195,6 +196,10 @@ All secrets come from environment variables. Never commit them.
 | `ADMIN_API_KEY` | Shared key for the pilot admin API (`X-Admin-Api-Key` header); when unset the admin endpoints reject every request |
 | `WA_TEMPLATE_DOCTOR_UNAVAILABLE_NAME` | Approved doctor-unavailability Utility template name (default: `doctor_unavailable_reschedule_v1`) |
 | `WA_TEMPLATE_DOCTOR_UNAVAILABLE_LANGUAGE` | Approved template language code (default: `en`) |
+| `NOTIFICATION_DISPATCH_ENABLED` | Drain the notification outbox (default: `true`; `false` pauses sending, notices stay queued) |
+| `NOTIFICATION_DISPATCH_BATCH_SIZE` | Max notices claimed per dispatch poll (default: `20`) |
+| `NOTIFICATION_DISPATCH_SENDS_PER_SECOND` | Dispatch send-rate limit (default: `5`) |
+| `NOTIFICATION_DISPATCH_MAX_ATTEMPTS` | Send attempts before a notice is `FAILED` for manual follow-up (default: `5`) |
 
 ```yaml
 # application.yaml
@@ -223,8 +228,14 @@ needs the `X-Admin-Api-Key` header (optional `X-Admin-Actor` is recorded as
 `created_by`). Creating/previewing sends **no** patient message; it blocks
 the affected slot windows, marks eligible appointments
 `RESCHEDULE_REQUIRED`, and returns how many patients are affected. Staff then
-explicitly confirm; confirmation is idempotent, so repeating it changes
-nothing and cannot create duplicate notifications.
+explicitly confirm. Confirmation enqueues one notification per affected
+patient into the outbox (`t_notification_outbox`, idempotency key
+`unavail:<unavailabilityId>:<appointmentId>`) and only then marks the record
+`NOTIFIED` — same transaction, so notices cannot be lost. A background
+dispatcher drains the queue in rate-limited batches (default 20 per poll,
+5 sends/second) with backoff retries; failed/undeliverable notices stay
+`FAILED` in the outbox for manual follow-up. Confirmation is idempotent, so
+repeating it enqueues nothing twice.
 
 ```bash
 # 1. Create a draft + preview impact (201). Omit fromTime/toTime for a full day.
@@ -241,15 +252,17 @@ curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/doctor-unavailability/
 # 3. Explicitly confirm (safe to retry; repeats return "alreadyConfirmed": true)
 curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/doctor-unavailability/<id>/confirm" \
   -H "X-Admin-Api-Key: $ADMIN_API_KEY"
-# -> {"status":"CONFIRMED","confirmed":true,"alreadyConfirmed":false,"affectedPatientCount":2,...}
+# -> {"status":"NOTIFIED","confirmed":true,"alreadyConfirmed":false,"affectedPatientCount":2,"enqueuedNotificationCount":2,"newlyEnqueuedCount":2,...}
 ```
 
 Errors are RFC 9457 `application/problem+json`: `400` invalid date/time
 range or body, `401` missing/wrong API key, `404` unknown clinic, doctor not
 in the clinic, or unknown unavailability id, `409` wrong state for the action
-(e.g. previewing after confirmation). Patient notification enqueue/dispatch
-is a separate step (issue #16); a `CONFIRMED` record is what it consumes.
-The template it will send is implemented (issue #23, below).
+(e.g. previewing after confirmation). Delivery outcomes are queryable per
+unavailability — `GET .../doctor-unavailability/<id>/notifications`, or
+`?status=FAILED` for only the notices staff must follow up manually (each
+row carries attempts and the last error). The template the dispatcher sends
+is implemented (issue #23, below).
 
 ### WhatsApp Utility template: doctor unavailable
 
@@ -267,8 +280,9 @@ before any send can succeed; the exact category, body text, sample values
 and button order to create are documented in
 [`docs/WHATSAPP_TEMPLATES.md`](docs/WHATSAPP_TEMPLATES.md). Sends go through
 the same idempotent outbound path as other messages (`TEMPLATE` rows in
-`t_outbound_messages`); deciding when to notify each affected patient is the
-outbox/dispatch step of issue #16.
+`t_outbound_messages`), driven by the notification outbox of issue #16:
+confirmation enqueues, the rate-limited dispatcher sends, and a retried
+confirmation or dispatch can never message a patient twice.
 
 ---
 

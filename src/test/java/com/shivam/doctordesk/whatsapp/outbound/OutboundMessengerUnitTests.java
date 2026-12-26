@@ -49,8 +49,11 @@ class OutboundMessengerUnitTests {
     void duplicateKeyIsNotSentAgain() {
         when(messageLog.insertOutboundPending(any(), any(), any(), any(), any(), any())).thenReturn(Optional.empty());
 
-        messenger.send(CLINIC, TO, "wamid.A:0", MessageFactory.text("hi"));
+        OutboundMessenger.SendOutcome outcome =
+                messenger.send(CLINIC, TO, "wamid.A:0", MessageFactory.text("hi"));
 
+        assertThat(outcome.outcome()).isEqualTo(OutboundMessenger.Outcome.ALREADY_RECORDED);
+        assertThat(outcome.deliveredOrRecorded()).isTrue();
         verifyNoInteractions(client);
     }
 
@@ -64,8 +67,9 @@ class OutboundMessengerUnitTests {
         when(messageLog.insertOutboundPending(any(), any(), any(), any(), any(), any())).thenReturn(Optional.of(rowId));
         when(client.send(eq("pnid-1"), anyString())).thenReturn(new WhatsAppClient.SendResult(true, "wamid.OUT", null, null));
 
-        messenger.send(CLINIC, TO, "wamid.A:0", msg);
+        OutboundMessenger.SendOutcome outcome = messenger.send(CLINIC, TO, "wamid.A:0", msg);
 
+        assertThat(outcome.outcome()).isEqualTo(OutboundMessenger.Outcome.SENT);
         ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
         verify(messageLog).insertOutboundPending(eq(CLINIC.id()), eq(appointmentId), eq(TO), eq("INTERACTIVE"),
                 eq("wamid.A:0"), payload.capture());
@@ -88,8 +92,13 @@ class OutboundMessengerUnitTests {
         when(messageLog.insertOutboundPending(any(), any(), any(), any(), any(), any())).thenReturn(Optional.of(rowId));
         when(client.send(any(), any())).thenReturn(new WhatsAppClient.SendResult(false, null, "190", "Token expired"));
 
-        messenger.send(CLINIC, TO, "wamid.A:0", MessageFactory.text("hi"));
+        OutboundMessenger.SendOutcome outcome =
+                messenger.send(CLINIC, TO, "wamid.A:0", MessageFactory.text("hi"));
 
+        assertThat(outcome.outcome()).isEqualTo(OutboundMessenger.Outcome.FAILED);
+        assertThat(outcome.errorCode()).isEqualTo("190");
+        assertThat(outcome.errorMessage()).isEqualTo("Token expired");
+        assertThat(outcome.deliveredOrRecorded()).isFalse();
         verify(messageLog).markFailed(rowId, "190", "Token expired");
         verify(messageLog, never()).markSent(any(), any());
     }

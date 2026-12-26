@@ -42,3 +42,19 @@ whatsapp:
 # admin endpoints fail closed and reject every request.
 admin:
   api-key: ${ADMIN_API_KEY:}
+
+# Unavailability notification outbox dispatch (issue #16). Confirmation only
+# enqueues; this dispatcher drains the queue in bounded, rate-limited
+# batches. Set NOTIFICATION_DISPATCH_ENABLED=false to pause sending (notices
+# stay queued). Failed notices retry with backoff up to max-attempts, then
+# stay FAILED in t_notification_outbox for manual follow-up.
+notifications:
+  dispatch:
+    enabled: ${NOTIFICATION_DISPATCH_ENABLED:true}
+    poll-interval-ms: ${NOTIFICATION_DISPATCH_POLL_INTERVAL_MS:5000}
+    batch-size: ${NOTIFICATION_DISPATCH_BATCH_SIZE:20}
+    sends-per-second: ${NOTIFICATION_DISPATCH_SENDS_PER_SECOND:5}
+    max-attempts: ${NOTIFICATION_DISPATCH_MAX_ATTEMPTS:5}
+    retry-base-delay-seconds: ${NOTIFICATION_DISPATCH_RETRY_BASE_DELAY_SECONDS:30}
+    retry-max-delay-seconds: ${NOTIFICATION_DISPATCH_RETRY_MAX_DELAY_SECONDS:1800}
+    stale-claim-seconds: ${NOTIFICATION_DISPATCH_STALE_CLAIM_SECONDS:300}
