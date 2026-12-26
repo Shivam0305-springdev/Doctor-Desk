@@ -212,37 +212,55 @@ public class BookingRepository {
     /**
      * Cancel the appointment and restore the window seat in the same transaction.
      *
-     * <p>The status guard is the exactly-once mechanism: the seat is returned
-     * only when this call's single UPDATE actually moves the appointment out
-     * of a cancellable status, so a duplicate or stale button tap (already
+     * <p>The status guard is the exactly-once mechanism: the appointment row
+     * is locked ({@code FOR UPDATE}) and the seat is returned only when this
+     * call's guarded UPDATE actually moves the appointment out of a
+     * cancellable status, so a duplicate or stale button tap (already
      * cancelled, completed, no-show, overflow-review, another patient's or
      * another clinic's appointment) matches no row, changes nothing, and
-     * returns {@code false} for the stale reply.
+     * returns {@code false} for the stale reply. Written without a Postgres
+     * {@code RETURNING} clause so the H2 test suite exercises this exact SQL.
      */
     @Transactional
     public boolean cancel(UUID clinicId, UUID patientId, UUID appointmentId) {
         Optional<UUID> windowId = jdbc.sql("""
-                        UPDATE t_appointment_master
-                        SET status = :cancelled, updated_at = NOW()
+                        SELECT slot_window_id
+                        FROM t_appointment_master
                         WHERE id = :a AND clinic_id = :c AND patient_id = :p
                           AND status IN """ + CANCELLABLE_STATUSES + """
-                        RETURNING slot_window_id
+                        FOR UPDATE
                         """)
-                .param("cancelled", AppointmentStatus.CANCELLED.name())
                 .param("a", appointmentId)
                 .param("c", clinicId)
                 .param("p", patientId)
                 .query(UUID.class)
                 .optional();
+        if (windowId.isEmpty()) {
+            return false;
+        }
 
-        windowId.ifPresent(w -> jdbc.sql("""
+        int updated = jdbc.sql("""
+                        UPDATE t_appointment_master
+                        SET status = :cancelled, updated_at = NOW()
+                        WHERE id = :a AND clinic_id = :c AND patient_id = :p
+                          AND status IN """ + CANCELLABLE_STATUSES)
+                .param("cancelled", AppointmentStatus.CANCELLED.name())
+                .param("a", appointmentId)
+                .param("c", clinicId)
+                .param("p", patientId)
+                .update();
+        if (updated == 0) {
+            return false; // Lost a race with another cancellation; seat already returned there.
+        }
+
+        jdbc.sql("""
                         UPDATE t_slot_windows
                         SET booked_count = GREATEST(booked_count - 1, 0), version = version + 1, updated_at = NOW()
                         WHERE id = :w
                         """)
-                .param("w", w)
-                .update());
-        return windowId.isPresent();
+                .param("w", windowId.get())
+                .update();
+        return true;
     }
 
     // ---------- mappers ----------
