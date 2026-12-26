@@ -284,6 +284,13 @@ the same idempotent outbound path as other messages (`TEMPLATE` rows in
 confirmation enqueues, the rate-limited dispatcher sends, and a retried
 confirmation or dispatch can never message a patient twice.
 
+Tapping **Cancel appointment** (`cancelyes_<appointmentId>`) cancels that
+patient's affected (`RESCHEDULE_REQUIRED`) appointment and returns its seat
+exactly once — the same handler as cancelling from *My appointments*, and it
+works even while the chat is in human handoff. Duplicate or stale taps
+(already cancelled, completed, no-show) change nothing and get a clear
+"no longer active" reply with the main menu instead of silence.
+
 ---
 
 ## Webhook Security

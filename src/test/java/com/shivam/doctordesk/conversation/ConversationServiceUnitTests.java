@@ -305,6 +305,39 @@ class ConversationServiceUnitTests {
         }
 
         @Test
+        void cancelFromUnavailabilityNoticeIsHandledDuringHandoff() {
+            // Issue #15: the notice's cancelyes_<id> button must not be
+            // swallowed by the handoff silence.
+            givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(1));
+            UUID appointmentId = UUID.randomUUID();
+            when(booking.cancel(CLINIC.id(), PATIENT_ID, appointmentId)).thenReturn(true);
+
+            List<OutMsg> out = service.handle(CLINIC, reply("cancelyes_" + appointmentId));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("cancelled");
+            assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+            verify(booking).cancel(CLINIC.id(), PATIENT_ID, appointmentId);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
+        void staleCancelDuringHandoffGetsClearReplyInsteadOfSilence() {
+            givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(1));
+            UUID appointmentId = UUID.randomUUID();
+            when(booking.cancel(CLINIC.id(), PATIENT_ID, appointmentId)).thenReturn(false);
+
+            List<OutMsg> out = service.handle(CLINIC, reply("cancelyes_" + appointmentId));
+
+            assertThat(out).hasSize(2);
+            assertThat(body(out.get(0))).contains("no longer active").contains("No change was made");
+            assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
+            assertThat(savedState()).isEqualTo(State.IDLE);
+            verifyNoInteractions(handoff);
+        }
+
+        @Test
         void handoffExpiresAfterTwelveHours() {
             givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(13));
 
@@ -787,6 +820,21 @@ class ConversationServiceUnitTests {
 
             assertThat(body(out.get(0))).contains("no longer active");
             verify(booking, never()).cancel(any(), any(), any());
+        }
+
+        @Test
+        void duplicateCancelTapGetsStaleReply() {
+            // First tap cancels; the duplicate delivery finds nothing
+            // cancellable and is answered as stale (seat guard is covered
+            // against the database in BookingRepositoryCancelTests).
+            when(booking.cancel(CLINIC.id(), PATIENT_ID, appt.id())).thenReturn(true, false);
+
+            List<OutMsg> first = service.handle(CLINIC, reply("cancelyes_" + appt.id()));
+            List<OutMsg> duplicate = service.handle(CLINIC, reply("cancelyes_" + appt.id()));
+
+            assertThat(body(first.get(0))).contains("has been cancelled");
+            assertThat(body(duplicate.get(0))).contains("no longer active").contains("No change was made");
+            assertThat(optionIds(duplicate.get(1))).containsExactly("book", "myappts", "reception");
         }
     }
 }

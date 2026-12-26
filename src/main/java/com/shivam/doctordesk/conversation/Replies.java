@@ -154,8 +154,10 @@ final class Replies {
         return MessageFactory.text("Your appointment has been cancelled.");
     }
 
+    /** Stale/duplicate button tap: nothing was changed; say so plainly instead of staying silent. */
     static OutMsg appointmentGone() {
-        return MessageFactory.text("This appointment is no longer active because it was already cancelled or completed.");
+        return MessageFactory.text("This appointment is no longer active, so it cannot be cancelled "
+                + "again — it may already be cancelled or completed. No change was made.");
     }
 
     static OutMsg noDoctors() {
