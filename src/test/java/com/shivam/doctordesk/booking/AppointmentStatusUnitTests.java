@@ -31,6 +31,21 @@ class AppointmentStatusUnitTests {
     }
 
     @Test
+    void cancellableIncludesRescheduleRequiredButNotStaleStatuses() {
+        // Issue #15: the unavailability notice's cancel button targets a
+        // RESCHEDULE_REQUIRED appointment, which is not "active" but must
+        // still be cancellable so its seat is returned.
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.isCancellable()).isTrue();
+        assertThat(AppointmentStatus.CONFIRMED.isCancellable()).isTrue();
+        assertThat(AppointmentStatus.RESCHEDULE_REQUIRED.isCancellable()).isTrue();
+        assertThat(AppointmentStatus.RESCHEDULE_REQUIRED.isActive()).isFalse();
+        assertThat(AppointmentStatus.OVERFLOW_REVIEW.isCancellable()).isFalse();
+        assertThat(AppointmentStatus.CANCELLED.isCancellable()).isFalse();
+        assertThat(AppointmentStatus.COMPLETED.isCancellable()).isFalse();
+        assertThat(AppointmentStatus.NO_SHOW.isCancellable()).isFalse();
+    }
+
+    @Test
     void onlyRescheduleRequiredRequiresPatientAction() {
         for (AppointmentStatus status : AppointmentStatus.values()) {
             assertThat(status.requiresPatientAction())

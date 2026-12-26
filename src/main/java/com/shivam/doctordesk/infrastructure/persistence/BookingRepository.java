@@ -56,6 +56,16 @@ public class BookingRepository {
     private static final String ACTIVE_STATUSES =
             " ('" + AppointmentStatus.BOOKED_EXPECTED + "','" + AppointmentStatus.CONFIRMED + "') ";
 
+    /**
+     * Patient-cancellable statuses (mirrors {@link AppointmentStatus#isCancellable()}):
+     * the active statuses plus {@code RESCHEDULE_REQUIRED}, so a patient can
+     * cancel from the doctor-unavailability notice (issue #15). Deliberately
+     * not reused for the active/upcoming queries above.
+     */
+    private static final String CANCELLABLE_STATUSES =
+            " ('" + AppointmentStatus.BOOKED_EXPECTED + "','" + AppointmentStatus.CONFIRMED
+                    + "','" + AppointmentStatus.RESCHEDULE_REQUIRED + "') ";
+
     /** A window takes bookings only when active, available, and in AVAILABLE status (migration V5). */
     private static final String BOOKABLE_WINDOW =
             " is_active = TRUE AND is_available = TRUE AND status = 'AVAILABLE' ";
@@ -199,31 +209,58 @@ public class BookingRepository {
                 .optional();
     }
 
-    /** Cancel the appointment and restore the window seat in the same transaction. */
+    /**
+     * Cancel the appointment and restore the window seat in the same transaction.
+     *
+     * <p>The status guard is the exactly-once mechanism: the appointment row
+     * is locked ({@code FOR UPDATE}) and the seat is returned only when this
+     * call's guarded UPDATE actually moves the appointment out of a
+     * cancellable status, so a duplicate or stale button tap (already
+     * cancelled, completed, no-show, overflow-review, another patient's or
+     * another clinic's appointment) matches no row, changes nothing, and
+     * returns {@code false} for the stale reply. Written without a Postgres
+     * {@code RETURNING} clause so the H2 test suite exercises this exact SQL.
+     */
     @Transactional
     public boolean cancel(UUID clinicId, UUID patientId, UUID appointmentId) {
         Optional<UUID> windowId = jdbc.sql("""
-                        UPDATE t_appointment_master
-                        SET status = :cancelled, updated_at = NOW()
+                        SELECT slot_window_id
+                        FROM t_appointment_master
                         WHERE id = :a AND clinic_id = :c AND patient_id = :p
-                          AND status IN """ + ACTIVE_STATUSES + """
-                        RETURNING slot_window_id
+                          AND status IN """ + CANCELLABLE_STATUSES + """
+                        FOR UPDATE
                         """)
-                .param("cancelled", AppointmentStatus.CANCELLED.name())
                 .param("a", appointmentId)
                 .param("c", clinicId)
                 .param("p", patientId)
                 .query(UUID.class)
                 .optional();
+        if (windowId.isEmpty()) {
+            return false;
+        }
 
-        windowId.ifPresent(w -> jdbc.sql("""
+        int updated = jdbc.sql("""
+                        UPDATE t_appointment_master
+                        SET status = :cancelled, updated_at = NOW()
+                        WHERE id = :a AND clinic_id = :c AND patient_id = :p
+                          AND status IN """ + CANCELLABLE_STATUSES)
+                .param("cancelled", AppointmentStatus.CANCELLED.name())
+                .param("a", appointmentId)
+                .param("c", clinicId)
+                .param("p", patientId)
+                .update();
+        if (updated == 0) {
+            return false; // Lost a race with another cancellation; seat already returned there.
+        }
+
+        jdbc.sql("""
                         UPDATE t_slot_windows
                         SET booked_count = GREATEST(booked_count - 1, 0), version = version + 1, updated_at = NOW()
                         WHERE id = :w
                         """)
-                .param("w", w)
-                .update());
-        return windowId.isPresent();
+                .param("w", windowId.get())
+                .update();
+        return true;
     }
 
     // ---------- mappers ----------

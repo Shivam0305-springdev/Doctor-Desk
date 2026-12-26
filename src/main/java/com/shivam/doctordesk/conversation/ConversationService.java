@@ -41,6 +41,9 @@ import com.shivam.doctordesk.whatsapp.inbound.InboundMessage.Kind;
  *   IDLE --book--> [AWAITING_DOCTOR] --doc_<id>--> AWAITING_DATE --date_<yyyy-MM-dd> or typed date--> AWAITING_WINDOW
  *        --win_<id>--> AWAITING_CONFIRM --confirm_yes--> BOOKED_EXPECTED
  * Global in every state: menu, reception (HUMAN_HANDOFF), emergency words, myappts, appt_<id>, cancelyes_<id>.
+ * cancelyes_<id> is routed before the HUMAN_HANDOFF silence below: the unavailability notice's
+ * cancel button (issue #15) must work even while a receptionist has the chat, and a stale tap
+ * still gets a clear reply instead of silence. Other input stays silent during handoff.
  * AWAITING_DOCTOR is skipped when there is only one doctor. Dates are limited to today plus the next 6 days.
  * Unrecognised free text or unsupported media moves the session to HUMAN_HANDOFF, except at AWAITING_DATE,
  * where typed text is read as a date and unreadable input re-prompts.
@@ -150,6 +153,13 @@ public class ConversationService {
         if (id.equals("menu") || MENU_WORDS.contains(text)) {
             return toMenu(clinic);
         }
+        // Before the handoff silence: cancelling from the unavailability
+        // notice (or My appointments) is an explicit patient action on a
+        // specific appointment, so it is handled — and answered, including
+        // the stale case — even during HUMAN_HANDOFF (issue #15).
+        if (id.startsWith("cancelyes_")) {
+            return cancelAppointment(clinic, patientId, id);
+        }
         if (state == State.HUMAN_HANDOFF) {
             return Step.silent(state, ctx); // The receptionist is handling the chat; keep the bot silent
         }
@@ -158,9 +168,6 @@ public class ConversationService {
         }
         if (id.startsWith("appt_")) {
             return showAppointmentActions(clinic, patientId, id);
-        }
-        if (id.startsWith("cancelyes_")) {
-            return cancelAppointment(clinic, patientId, id);
         }
         if (id.equals("myappts") || wantsMyAppointments(text)) {
             return showMyAppointments(clinic, patientId);
