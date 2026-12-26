@@ -10,6 +10,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
+import com.shivam.doctordesk.notification.UnavailabilityNotificationService;
+import com.shivam.doctordesk.notification.UnavailabilityNotificationService.EnqueueResult;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.DoctorUnavailability;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
@@ -31,12 +33,14 @@ import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepo
  * appointment identifiers staff need for the confirmation step. Previewing
  * sends no notification and the record stays {@code DRAFT} until staff
  * explicitly {@link #confirm confirm} it (issue #14). Confirmation records
- * the staff decision exactly once ({@code DRAFT} -&gt; {@code CONFIRMED});
- * enqueueing and dispatching the patient notifications is the separate
- * outbox step of issue #16 (template: issue #23), which moves a
- * {@code CONFIRMED} record to {@code NOTIFIED}. Because the transition can
- * happen only once, a duplicate or retried confirmation can never trigger a
- * second round of notifications.
+ * the staff decision exactly once ({@code DRAFT} -&gt; {@code CONFIRMED}),
+ * enqueues one outbox notice per affected appointment (issue #16, template:
+ * issue #23) and only then marks the record {@code NOTIFIED} — all in the
+ * same transaction, so a confirmed unavailability can never lose its
+ * notifications. Dispatch is the separate rate-limited step that drains the
+ * outbox. Because the transitions happen only once and every notice carries
+ * an idempotency key, a duplicate or retried confirmation can never enqueue
+ * or send a second round of notifications.
  *
  * <p>Windows are deactivated before appointments are inspected. The window
  * update takes the row locks that a concurrent booking's seat update also
@@ -91,18 +95,21 @@ public class UnavailabilityService {
      * Result of the explicit staff confirmation step.
      *
      * @param unavailability         the record after confirmation
-     *                               ({@code CONFIRMED}, or {@code NOTIFIED} when a
-     *                               repeat confirmation arrives after patients
-     *                               were already notified)
+     *                               ({@code NOTIFIED}: notices are queued in
+     *                               the outbox for rate-limited dispatch)
      * @param affectedAppointmentIds appointments now {@code RESCHEDULE_REQUIRED}
      *                               in the affected windows; these are the
-     *                               patients the notification step will contact
+     *                               patients being notified
      * @param alreadyConfirmed       true when this call was a duplicate/retry
-     *                               and changed nothing
+     *                               of an earlier confirmation
+     * @param enqueuedNotificationCount notices in the outbox for this record
+     * @param newlyEnqueuedCount     notices this call inserted (0 on a retry)
      */
     public record Confirmation(DoctorUnavailability unavailability,
                                List<UUID> affectedAppointmentIds,
-                               boolean alreadyConfirmed) {
+                               boolean alreadyConfirmed,
+                               long enqueuedNotificationCount,
+                               int newlyEnqueuedCount) {
 
         public Confirmation {
             Objects.requireNonNull(unavailability, "unavailability");
@@ -118,10 +125,13 @@ public class UnavailabilityService {
 
     private final DoctorUnavailabilityRepository unavailability;
     private final ClinicRepository clinics;
+    private final UnavailabilityNotificationService notifications;
 
-    public UnavailabilityService(DoctorUnavailabilityRepository unavailability, ClinicRepository clinics) {
+    public UnavailabilityService(DoctorUnavailabilityRepository unavailability, ClinicRepository clinics,
+                                 UnavailabilityNotificationService notifications) {
         this.unavailability = unavailability;
         this.clinics = clinics;
+        this.notifications = notifications;
     }
 
     /**
@@ -178,22 +188,27 @@ public class UnavailabilityService {
     }
 
     /**
-     * Records the explicit staff confirmation of a previewed unavailability:
-     * {@code DRAFT} -&gt; {@code CONFIRMED}, exactly once. The impact is applied
-     * first (in the same transaction), so confirming a draft that was created
-     * without a preview, or whose windows gained eligible appointments since
-     * the preview, still blocks the windows and marks the appointments before
-     * the confirmation is recorded.
+     * Records the explicit staff confirmation of a previewed unavailability
+     * and queues the patient notifications: {@code DRAFT} -&gt;
+     * {@code CONFIRMED} -&gt; enqueue one outbox notice per affected
+     * appointment (issue #16) -&gt; {@code NOTIFIED}, all in one transaction.
+     * The record is marked notified only after the enqueue succeeds; if
+     * enqueueing fails the whole confirmation rolls back and staff can retry.
+     * The impact is applied first (in the same transaction), so confirming a
+     * draft that was created without a preview, or whose windows gained
+     * eligible appointments since the preview, still blocks the windows and
+     * marks the appointments before anyone is notified.
      *
-     * <p>Safe to retry: confirming an already {@code CONFIRMED} (or already
-     * {@code NOTIFIED}) record changes nothing and returns the same affected
-     * appointments with {@code alreadyConfirmed} set, so a double click or a
-     * retried request cannot create duplicate notifications when the
-     * notification step (issue #16) consumes the confirmation. The row lock
-     * plus the conditional status transition serialise concurrent confirms.
+     * <p>Safe to retry: confirming an already {@code NOTIFIED} record changes
+     * nothing. A record left {@code CONFIRMED} by an older flow (confirmed
+     * before the outbox existed) is healed by the retry: its notices are
+     * enqueued idempotently and it moves to {@code NOTIFIED}. Either way the
+     * {@code unavail:<unavailabilityId>:<appointmentId>} idempotency keys
+     * guarantee no duplicate notice is ever enqueued. The row lock plus the
+     * conditional status transitions serialise concurrent confirms.
      *
-     * <p>No patient message is sent or enqueued here; that is issue #16,
-     * after the WhatsApp template of issue #23.
+     * <p>No patient message is sent here; the rate-limited dispatcher drains
+     * the outbox with the WhatsApp template of issue #23.
      *
      * @throws UnavailabilityNotFoundException if no such unavailability exists in the clinic
      * @throws IllegalStateException           if the record is {@code CLOSED}
@@ -206,25 +221,46 @@ public class UnavailabilityService {
                 .orElseThrow(() -> new UnavailabilityNotFoundException(
                         "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
         return switch (record.status()) {
-            case CONFIRMED, NOTIFIED -> new Confirmation(record,
-                    unavailability.findRescheduleRequiredAppointmentIds(record), true);
+            case NOTIFIED -> new Confirmation(record,
+                    unavailability.findRescheduleRequiredAppointmentIds(record), true,
+                    notifications.alreadyEnqueued(record).totalQueued(), 0);
             case CLOSED -> throw new IllegalStateException(
                     "unavailability " + unavailabilityId + " is CLOSED and cannot be confirmed");
+            case CONFIRMED -> {
+                // Confirmed before the outbox existed: enqueue (idempotently)
+                // and mark notified now, so the retry heals instead of
+                // stranding patients without a notice.
+                EnqueueResult enqueued = notifications.enqueueFor(record);
+                DoctorUnavailability notified = transition(clinicId, unavailabilityId,
+                        Status.CONFIRMED, Status.NOTIFIED);
+                yield new Confirmation(notified,
+                        unavailability.findRescheduleRequiredAppointmentIds(record), true,
+                        enqueued.totalQueued(), enqueued.newlyEnqueued());
+            }
             case DRAFT -> {
                 Preview preview = applyImpact(record);
-                if (!unavailability.transitionStatus(clinicId, unavailabilityId,
-                        Status.DRAFT, Status.CONFIRMED)) {
-                    // Unreachable while the row lock is held; fail loudly rather
-                    // than report a confirmation that was not recorded.
-                    throw new IllegalStateException(
-                            "unavailability " + unavailabilityId + " changed status during confirmation");
-                }
-                DoctorUnavailability confirmed = unavailability.findById(clinicId, unavailabilityId)
-                        .orElseThrow(() -> new UnavailabilityNotFoundException(
-                                "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
-                yield new Confirmation(confirmed, preview.affectedAppointmentIds(), false);
+                DoctorUnavailability confirmed = transition(clinicId, unavailabilityId,
+                        Status.DRAFT, Status.CONFIRMED);
+                EnqueueResult enqueued = notifications.enqueueFor(confirmed);
+                DoctorUnavailability notified = transition(clinicId, unavailabilityId,
+                        Status.CONFIRMED, Status.NOTIFIED);
+                yield new Confirmation(notified, preview.affectedAppointmentIds(), false,
+                        enqueued.totalQueued(), enqueued.newlyEnqueued());
             }
         };
+    }
+
+    /** Conditional status transition + re-read; fails loudly if the row moved under us. */
+    private DoctorUnavailability transition(UUID clinicId, UUID unavailabilityId, Status from, Status to) {
+        if (!unavailability.transitionStatus(clinicId, unavailabilityId, from, to)) {
+            // Unreachable while the row lock is held; fail loudly rather
+            // than report a transition that was not recorded.
+            throw new IllegalStateException(
+                    "unavailability " + unavailabilityId + " changed status during confirmation");
+        }
+        return unavailability.findById(clinicId, unavailabilityId)
+                .orElseThrow(() -> new UnavailabilityNotFoundException(
+                        "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
     }
 
     /**

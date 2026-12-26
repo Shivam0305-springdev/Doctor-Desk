@@ -8,19 +8,25 @@ import java.util.UUID;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.shivam.doctordesk.booking.UnavailabilityService;
 import com.shivam.doctordesk.booking.UnavailabilityService.Confirmation;
 import com.shivam.doctordesk.booking.UnavailabilityService.Preview;
+import com.shivam.doctordesk.booking.UnavailabilityNotFoundException;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
+import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.DoctorUnavailability;
+import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository;
+import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository.Entry;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Status;
 
@@ -38,15 +44,19 @@ import jakarta.validation.constraints.Size;
  * POST /api/admin/clinics/{clinicId}/doctor-unavailability            create draft + preview (201)
  * POST /api/admin/clinics/{clinicId}/doctor-unavailability/{id}/preview  re-preview a draft (200)
  * POST /api/admin/clinics/{clinicId}/doctor-unavailability/{id}/confirm  explicit confirmation (200)
+ * GET  /api/admin/clinics/{clinicId}/doctor-unavailability/{id}/notifications  queued notices (200)
  * </pre>
  *
  * <p>Every endpoint requires the admin API key (see
  * {@link AdminApiKeyInterceptor}). Creating or previewing sends no patient
  * message; the preview response carries the affected-patient count staff
- * confirm against. Confirmation is idempotent — repeating it returns the
- * same result with {@code alreadyConfirmed: true} and changes nothing, so a
- * duplicate request cannot create duplicate notifications when the
- * notification outbox (issue #16) consumes the confirmation.
+ * confirm against. Confirmation enqueues one outbox notice per affected
+ * patient (issue #16) and marks the record {@code NOTIFIED}; the
+ * rate-limited dispatcher sends them afterwards. Confirmation is idempotent
+ * — repeating it returns {@code alreadyConfirmed: true} and enqueues
+ * nothing twice. The notifications endpoint makes delivery outcomes,
+ * including {@code FAILED} notices needing manual follow-up, queryable
+ * (filter with {@code ?status=FAILED}).
  *
  * <p>Clinic and doctor access is validated on every call: the clinic must
  * exist and be active, the doctor must be an active doctor of that clinic,
@@ -65,10 +75,16 @@ public class AdminUnavailabilityController {
 
     private final UnavailabilityService unavailability;
     private final ClinicRepository clinics;
+    private final DoctorUnavailabilityRepository unavailabilityRecords;
+    private final NotificationOutboxRepository outbox;
 
-    public AdminUnavailabilityController(UnavailabilityService unavailability, ClinicRepository clinics) {
+    public AdminUnavailabilityController(UnavailabilityService unavailability, ClinicRepository clinics,
+                                         DoctorUnavailabilityRepository unavailabilityRecords,
+                                         NotificationOutboxRepository outbox) {
         this.unavailability = unavailability;
         this.clinics = clinics;
+        this.unavailabilityRecords = unavailabilityRecords;
+        this.outbox = outbox;
     }
 
     /**
@@ -121,6 +137,7 @@ public class AdminUnavailabilityController {
             LocalTime fromTime, LocalTime toTime, boolean fullDay, Kind kind, Status status,
             boolean confirmed, boolean alreadyConfirmed,
             int affectedPatientCount, List<UUID> affectedAppointmentIds,
+            long enqueuedNotificationCount, int newlyEnqueuedCount,
             Instant createdAt, Instant updatedAt) {
 
         static UnavailabilityConfirmationResponse from(Confirmation confirmation) {
@@ -130,7 +147,28 @@ public class AdminUnavailabilityController {
                     record.fromTime(), record.toTime(), record.isFullDay(), record.kind(), record.status(),
                     true, confirmation.alreadyConfirmed(),
                     confirmation.affectedAppointmentCount(), confirmation.affectedAppointmentIds(),
+                    confirmation.enqueuedNotificationCount(), confirmation.newlyEnqueuedCount(),
                     record.createdAt(), record.updatedAt());
+        }
+    }
+
+    /**
+     * One queued patient notice and its delivery outcome. The recipient
+     * phone is included so staff can follow up a {@code FAILED} notice
+     * manually; this endpoint is admin-key protected like the rest.
+     */
+    public record NotificationResponse(
+            UUID id, UUID appointmentId, String idempotencyKey, String recipientPhone,
+            NotificationOutboxRepository.Status status, int attempts,
+            Instant nextAttemptAt, Instant sentAt,
+            String lastErrorCode, String lastErrorMessage,
+            Instant createdAt, Instant updatedAt) {
+
+        static NotificationResponse from(Entry entry) {
+            return new NotificationResponse(entry.id(), entry.appointmentId(), entry.idempotencyKey(),
+                    entry.recipientPhone(), entry.status(), entry.attempts(), entry.nextAttemptAt(),
+                    entry.sentAt(), entry.lastErrorCode(), entry.lastErrorMessage(),
+                    entry.createdAt(), entry.updatedAt());
         }
     }
 
@@ -163,6 +201,25 @@ public class AdminUnavailabilityController {
                                                       @PathVariable UUID unavailabilityId) {
         requireActiveClinic(clinicId);
         return UnavailabilityConfirmationResponse.from(unavailability.confirm(clinicId, unavailabilityId));
+    }
+
+    /**
+     * Delivery outcomes for one unavailability's notices, oldest first.
+     * {@code ?status=FAILED} lists only the failed/undeliverable notices
+     * staff must follow up manually.
+     */
+    @GetMapping("/{unavailabilityId}/notifications")
+    public List<NotificationResponse> notifications(
+            @PathVariable UUID clinicId,
+            @PathVariable UUID unavailabilityId,
+            @RequestParam(required = false) NotificationOutboxRepository.Status status) {
+        requireActiveClinic(clinicId);
+        unavailabilityRecords.findById(clinicId, unavailabilityId)
+                .orElseThrow(() -> new UnavailabilityNotFoundException(
+                        "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
+        return outbox.findByUnavailability(clinicId, unavailabilityId, status).stream()
+                .map(NotificationResponse::from)
+                .toList();
     }
 
     private Clinic requireActiveClinic(UUID clinicId) {

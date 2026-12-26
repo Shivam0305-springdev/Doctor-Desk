@@ -98,21 +98,23 @@ public class DoctorUnavailableTemplate {
      * caller (the outbox in issue #16) and makes a repeat call a no-op in
      * {@link OutboundMessenger} instead of a duplicate patient message.
      */
-    public void send(Clinic clinic, String toE164, UUID appointmentId, String doctorName,
-                     LocalDate date, LocalTime start, LocalTime end, String idempotencyKey) {
+    public OutboundMessenger.SendOutcome send(Clinic clinic, String toE164, UUID appointmentId,
+                                              String doctorName, LocalDate date, LocalTime start,
+                                              LocalTime end, String idempotencyKey) {
         Objects.requireNonNull(clinic, "clinic");
         requireText(toE164, "toE164");
         requireText(idempotencyKey, "idempotencyKey");
-        messenger.send(clinic, toE164, idempotencyKey,
+        return messenger.send(clinic, toE164, idempotencyKey,
                 message(appointmentId, clinic.name(), doctorName, date, start, end));
     }
 
     /** Convenience overload for callers holding an {@link AppointmentView}. */
-    public void send(Clinic clinic, String toE164, AppointmentView appointment, String idempotencyKey) {
+    public OutboundMessenger.SendOutcome send(Clinic clinic, String toE164,
+                                              AppointmentView appointment, String idempotencyKey) {
         Objects.requireNonNull(clinic, "clinic");
         requireText(toE164, "toE164");
         requireText(idempotencyKey, "idempotencyKey");
-        messenger.send(clinic, toE164, idempotencyKey, message(clinic.name(), appointment));
+        return messenger.send(clinic, toE164, idempotencyKey, message(clinic.name(), appointment));
     }
 
     private static String blankToDefault(String value, String fallback) {

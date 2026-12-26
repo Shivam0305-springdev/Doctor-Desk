@@ -24,7 +24,10 @@ import com.shivam.doctordesk.common.JsonSupport;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.DoctorUnavailability;
+import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
+import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository;
+import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository.Entry;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Status;
 
 import tools.jackson.databind.ObjectMapper;
@@ -36,6 +39,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -60,18 +64,22 @@ class AdminUnavailabilityControllerTests {
 
     private UnavailabilityService service;
     private ClinicRepository clinics;
+    private DoctorUnavailabilityRepository records;
+    private NotificationOutboxRepository outbox;
     private MockMvc mvc;
 
     @BeforeEach
     void setUp() {
         service = mock(UnavailabilityService.class);
         clinics = mock(ClinicRepository.class);
+        records = mock(DoctorUnavailabilityRepository.class);
+        outbox = mock(NotificationOutboxRepository.class);
         when(clinics.findActiveById(CLINIC_ID)).thenReturn(Optional.of(
                 new Clinic(CLINIC_ID, "Clinic", "pn-1", "+919800000000", ZoneId.of("Asia/Kolkata"), 15)));
         LocalValidatorFactoryBean validator = new LocalValidatorFactoryBean();
         validator.afterPropertiesSet();
         mvc = MockMvcBuilders
-                .standaloneSetup(new AdminUnavailabilityController(service, clinics))
+                .standaloneSetup(new AdminUnavailabilityController(service, clinics, records, outbox))
                 .setControllerAdvice(new AdminApiExceptionHandler())
                 .setValidator(validator)
                 .addInterceptors(new AdminApiKeyInterceptor(
@@ -225,20 +233,23 @@ class AdminUnavailabilityControllerTests {
     @Test
     void confirmReturnsClearResultAndRepeatIsIdempotent() throws Exception {
         when(service.confirm(CLINIC_ID, UNAVAILABILITY_ID))
-                .thenReturn(new Confirmation(record(Status.CONFIRMED), List.of(APPOINTMENT_ID), false))
-                .thenReturn(new Confirmation(record(Status.CONFIRMED), List.of(APPOINTMENT_ID), true));
+                .thenReturn(new Confirmation(record(Status.NOTIFIED), List.of(APPOINTMENT_ID), false, 1, 1))
+                .thenReturn(new Confirmation(record(Status.NOTIFIED), List.of(APPOINTMENT_ID), true, 1, 0));
 
         mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/confirm")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.confirmed").value(true))
                 .andExpect(jsonPath("$.alreadyConfirmed").value(false))
-                .andExpect(jsonPath("$.status").value("CONFIRMED"))
+                .andExpect(jsonPath("$.status").value("NOTIFIED"))
+                .andExpect(jsonPath("$.enqueuedNotificationCount").value(1))
+                .andExpect(jsonPath("$.newlyEnqueuedCount").value(1))
                 .andExpect(jsonPath("$.affectedPatientCount").value(1));
         mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/confirm")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.alreadyConfirmed").value(true))
+                .andExpect(jsonPath("$.newlyEnqueuedCount").value(0))
                 .andExpect(jsonPath("$.affectedPatientCount").value(1));
     }
 
@@ -256,6 +267,37 @@ class AdminUnavailabilityControllerTests {
         mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/confirm")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
                 .andExpect(status().isConflict());
+    }
+
+    @Test
+    void notificationsAreQueryableIncludingFailedForManualFollowUp() throws Exception {
+        Entry failed = new Entry(UUID.randomUUID(), CLINIC_ID, UNAVAILABILITY_ID, APPOINTMENT_ID,
+                "unavail:" + UNAVAILABILITY_ID + ":" + APPOINTMENT_ID, "+919800000001", "Dr A",
+                DATE, LocalTime.of(10, 0), LocalTime.of(11, 0),
+                NotificationOutboxRepository.Status.FAILED, 5,
+                Instant.parse("2026-12-26T10:00:00Z"), null, null,
+                "131026", "Undeliverable",
+                Instant.parse("2026-12-26T10:00:00Z"), Instant.parse("2026-12-26T11:00:00Z"));
+        when(records.findById(CLINIC_ID, UNAVAILABILITY_ID))
+                .thenReturn(Optional.of(record(Status.NOTIFIED)));
+        when(outbox.findByUnavailability(CLINIC_ID, UNAVAILABILITY_ID,
+                NotificationOutboxRepository.Status.FAILED)).thenReturn(List.of(failed));
+
+        mvc.perform(get(BASE + "/" + UNAVAILABILITY_ID + "/notifications")
+                        .param("status", "FAILED")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].status").value("FAILED"))
+                .andExpect(jsonPath("$[0].attempts").value(5))
+                .andExpect(jsonPath("$[0].lastErrorCode").value("131026"))
+                .andExpect(jsonPath("$[0].recipientPhone").value("+919800000001"))
+                .andExpect(jsonPath("$[0].appointmentId").value(APPOINTMENT_ID.toString()));
+
+        UUID unknown = UUID.randomUUID();
+        when(records.findById(CLINIC_ID, unknown)).thenReturn(Optional.empty());
+        mvc.perform(get(BASE + "/" + unknown + "/notifications")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isNotFound());
     }
 
     @Test

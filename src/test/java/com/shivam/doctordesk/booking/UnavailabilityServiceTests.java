@@ -26,6 +26,8 @@ import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepo
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.DoctorUnavailability;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Status;
+import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository;
+import com.shivam.doctordesk.notification.UnavailabilityNotificationService;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -88,8 +90,13 @@ class UnavailabilityServiceTests {
                 () -> new DataSourceTransactionManager(dataSource));
         context.registerBean(DoctorUnavailabilityRepository.class, () -> repository);
         context.registerBean(ClinicRepository.class, () -> new ClinicRepository(jdbc));
+        context.registerBean(NotificationOutboxRepository.class,
+                () -> new NotificationOutboxRepository(jdbc));
+        context.registerBean(UnavailabilityNotificationService.class,
+                () -> new UnavailabilityNotificationService(new NotificationOutboxRepository(jdbc), java.time.Clock.systemUTC()));
         context.registerBean(UnavailabilityService.class,
-                () -> new UnavailabilityService(repository, new ClinicRepository(jdbc)));
+                () -> new UnavailabilityService(repository, new ClinicRepository(jdbc),
+                        new UnavailabilityNotificationService(new NotificationOutboxRepository(jdbc), java.time.Clock.systemUTC())));
         context.refresh();
         return context.getBean(UnavailabilityService.class);
     }
@@ -341,16 +348,22 @@ class UnavailabilityServiceTests {
         Confirmation repeat = service.confirm(CLINIC, id);
 
         assertThat(first.alreadyConfirmed()).isFalse();
-        assertThat(first.unavailability().status()).isEqualTo(Status.CONFIRMED);
+        // Confirmation enqueues the notices (issue #16) and only then marks
+        // the record NOTIFIED, in the same transaction.
+        assertThat(first.unavailability().status()).isEqualTo(Status.NOTIFIED);
         assertThat(first.affectedAppointmentIds()).containsExactly(booked, confirmedAppt);
         assertThat(first.affectedAppointmentCount()).isEqualTo(2);
-        // Duplicate confirmation: same result, nothing changes again.
+        assertThat(first.enqueuedNotificationCount()).isEqualTo(2);
+        assertThat(first.newlyEnqueuedCount()).isEqualTo(2);
+        // Duplicate confirmation: same result, nothing enqueued twice.
         assertThat(repeat.alreadyConfirmed()).isTrue();
-        assertThat(repeat.unavailability().status()).isEqualTo(Status.CONFIRMED);
+        assertThat(repeat.unavailability().status()).isEqualTo(Status.NOTIFIED);
         assertThat(repeat.affectedAppointmentIds()).isEqualTo(first.affectedAppointmentIds());
+        assertThat(repeat.enqueuedNotificationCount()).isEqualTo(2);
+        assertThat(repeat.newlyEnqueuedCount()).isZero();
         assertThat(windowVersion(win)).isEqualTo(versionAfterConfirm);
         assertThat(unavailability.findById(CLINIC, id))
-                .get().extracting(DoctorUnavailability::status).isEqualTo(Status.CONFIRMED);
+                .get().extracting(DoctorUnavailability::status).isEqualTo(Status.NOTIFIED);
         assertThat(statusOf(booked)).isEqualTo(AppointmentStatus.RESCHEDULE_REQUIRED);
     }
 
@@ -364,6 +377,8 @@ class UnavailabilityServiceTests {
         Confirmation confirmation = service.confirm(CLINIC, draft.id());
 
         assertThat(confirmation.alreadyConfirmed()).isFalse();
+        assertThat(confirmation.unavailability().status()).isEqualTo(Status.NOTIFIED);
+        assertThat(confirmation.enqueuedNotificationCount()).isEqualTo(1);
         assertThat(confirmation.affectedAppointmentIds()).containsExactly(appt);
         assertWindowState(win, false, false, SlotWindowStatus.BLOCKED);
         assertThat(statusOf(appt)).isEqualTo(AppointmentStatus.RESCHEDULE_REQUIRED);
@@ -463,6 +478,33 @@ class UnavailabilityServiceTests {
                         CHECK (status IN ('BOOKED_EXPECTED', 'OVERFLOW_REVIEW', 'CONFIRMED',
                                           'RESCHEDULE_REQUIRED', 'CANCELLED', 'COMPLETED', 'NO_SHOW')))
                 """).update();
+        jdbc.sql("""
+                CREATE TABLE t_patient_master (
+                    id UUID PRIMARY KEY, clinic_id UUID NOT NULL,
+                    phone_e164 VARCHAR(20) NOT NULL, full_name VARCHAR(150),
+                    opted_out BOOLEAN NOT NULL DEFAULT FALSE)
+                """).update();
+        // Mirrors migration V7 (issue #16).
+        jdbc.sql("""
+                CREATE TABLE t_notification_outbox (
+                    id UUID PRIMARY KEY, clinic_id UUID NOT NULL,
+                    unavailability_id UUID NOT NULL, appointment_id UUID NOT NULL,
+                    idempotency_key VARCHAR(160) NOT NULL,
+                    recipient_phone VARCHAR(20) NOT NULL, doctor_name VARCHAR(150) NOT NULL,
+                    appointment_date DATE NOT NULL, window_start TIME NOT NULL, window_end TIME NOT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'QUEUED',
+                    attempts INT NOT NULL DEFAULT 0,
+                    next_attempt_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    claimed_at TIMESTAMP WITH TIME ZONE, sent_at TIMESTAMP WITH TIME ZONE,
+                    last_error_code VARCHAR(50), last_error_message VARCHAR(1000),
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    CONSTRAINT uq_notification_outbox_key UNIQUE (idempotency_key),
+                    CONSTRAINT uq_notification_outbox_appointment UNIQUE (unavailability_id, appointment_id),
+                    CONSTRAINT chk_notification_outbox_status
+                        CHECK (status IN ('QUEUED', 'SENDING', 'SENT', 'FAILED')),
+                    CONSTRAINT chk_notification_outbox_attempts CHECK (attempts >= 0))
+                """).update();
     }
 
     private void seedClinicAndDoctors() {
@@ -502,13 +544,16 @@ class UnavailabilityServiceTests {
 
     private UUID appointment(UUID windowId, UUID doctorId, AppointmentStatus status, int queuePosition) {
         UUID id = UUID.randomUUID();
+        UUID patientId = UUID.randomUUID();
+        jdbc.sql("INSERT INTO t_patient_master (id, clinic_id, phone_e164) VALUES (:id, :c, :phone)")
+                .param("id", patientId).param("c", CLINIC).param("phone", "+919800000001").update();
         jdbc.sql("""
                         INSERT INTO t_appointment_master
                             (id, clinic_id, doctor_id, patient_id, slot_window_id, queue_position, status)
                         VALUES (:id, :c, :d, :p, :w, :q, :s)
                         """)
                 .param("id", id).param("c", CLINIC).param("d", doctorId)
-                .param("p", UUID.randomUUID()).param("w", windowId)
+                .param("p", patientId).param("w", windowId)
                 .param("q", queuePosition).param("s", status.name())
                 .update();
         return id;
