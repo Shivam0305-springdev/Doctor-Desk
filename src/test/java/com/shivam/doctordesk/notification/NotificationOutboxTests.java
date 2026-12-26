@@ -51,7 +51,7 @@ import static org.mockito.Mockito.when;
 
 /**
  * Issue #16 against H2 (PostgreSQL mode) with DDL mirroring migrations
- * V2 + V5 + V7: confirmation enqueues idempotent outbox notices and marks
+ * V2 + V5 + V7 + V8: confirmation enqueues idempotent outbox notices and marks
  * the record NOTIFIED only after enqueue; the dispatcher drains the queue
  * in rate-limited batches, retries failures with backoff, and records
  * terminal failures for manual follow-up. The template sender is mocked —
@@ -251,7 +251,7 @@ class NotificationOutboxTests {
 
         DispatchResult result = dispatcher(properties(20, 1000, 5)).dispatchDue();
 
-        assertThat(result).isEqualTo(new DispatchResult(2, 2, 0, 0));
+        assertThat(result).isEqualTo(new DispatchResult(2, 2, 0, 0, 0));
         List<Entry> entries = outbox.findByUnavailability(CLINIC, id, null);
         assertThat(entries).allSatisfy(entry -> {
             assertThat(entry.status()).isEqualTo(NotificationOutboxRepository.Status.SENT);
@@ -291,7 +291,7 @@ class NotificationOutboxTests {
         NotificationDispatcher dispatcher = dispatcher(properties(20, 1000, 3));
 
         DispatchResult first = dispatcher.dispatchDue();
-        assertThat(first).isEqualTo(new DispatchResult(1, 0, 1, 0));
+        assertThat(first).isEqualTo(new DispatchResult(1, 0, 1, 0, 0));
         Entry entry = outbox.findByUnavailability(CLINIC, id, null).get(0);
         assertThat(entry.status()).isEqualTo(NotificationOutboxRepository.Status.QUEUED);
         assertThat(entry.attempts()).isEqualTo(1);
@@ -310,7 +310,7 @@ class NotificationOutboxTests {
 
         clock.advance(Duration.ofSeconds(60));
         DispatchResult third = dispatcher.dispatchDue();
-        assertThat(third).isEqualTo(new DispatchResult(1, 0, 0, 1));
+        assertThat(third).isEqualTo(new DispatchResult(1, 0, 0, 1, 0));
         entry = outbox.findByUnavailability(CLINIC, id, null).get(0);
         assertThat(entry.status()).isEqualTo(NotificationOutboxRepository.Status.FAILED);
         assertThat(entry.attempts()).isEqualTo(3);
@@ -448,7 +448,7 @@ class NotificationOutboxTests {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
-    // ---------- schema / seed helpers (DDL mirrors migrations V2 + V5 + V7) ----------
+    // ---------- schema / seed helpers (DDL mirrors migrations V2 + V5 + V7 + V8) ----------
 
     private void createSchema() {
         jdbc.sql("""
@@ -510,6 +510,7 @@ class NotificationOutboxTests {
                 CREATE TABLE t_notification_outbox (
                     id UUID PRIMARY KEY, clinic_id UUID NOT NULL,
                     unavailability_id UUID NOT NULL, appointment_id UUID NOT NULL,
+                    notice_kind VARCHAR(20) NOT NULL DEFAULT 'INITIAL',
                     idempotency_key VARCHAR(160) NOT NULL,
                     recipient_phone VARCHAR(20) NOT NULL, doctor_name VARCHAR(150) NOT NULL,
                     appointment_date DATE NOT NULL, window_start TIME NOT NULL, window_end TIME NOT NULL,
@@ -521,9 +522,12 @@ class NotificationOutboxTests {
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     CONSTRAINT uq_notification_outbox_key UNIQUE (idempotency_key),
-                    CONSTRAINT uq_notification_outbox_appointment UNIQUE (unavailability_id, appointment_id),
+                    CONSTRAINT uq_notification_outbox_appointment_kind
+                        UNIQUE (unavailability_id, appointment_id, notice_kind),
+                    CONSTRAINT chk_notification_outbox_kind
+                        CHECK (notice_kind IN ('INITIAL', 'REMINDER')),
                     CONSTRAINT chk_notification_outbox_status
-                        CHECK (status IN ('QUEUED', 'SENDING', 'SENT', 'FAILED')),
+                        CHECK (status IN ('QUEUED', 'SENDING', 'SENT', 'FAILED', 'SKIPPED')),
                     CONSTRAINT chk_notification_outbox_attempts CHECK (attempts >= 0))
                 """).update();
     }

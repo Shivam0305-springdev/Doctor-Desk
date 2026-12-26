@@ -32,7 +32,10 @@ import com.shivam.doctordesk.whatsapp.outbound.OutboundMessenger.SendOutcome;
  * retried dispatch cannot message twice), back to {@code QUEUED} with
  * exponential backoff after a failed attempt, and terminally {@code FAILED}
  * — queryable for manual follow-up — once {@code maxAttempts} is exhausted
- * or the clinic is no longer active.
+ * or the clinic is no longer active. Initial and reminder notices
+ * (issue #18) dispatch identically; a notice whose patient has already
+ * rescheduled or cancelled by dispatch time is {@code SKIPPED} instead of
+ * arriving as a stale duplicate.
  */
 @Component
 public class NotificationDispatcher {
@@ -40,6 +43,7 @@ public class NotificationDispatcher {
     private static final Logger LOG = LoggerFactory.getLogger(NotificationDispatcher.class);
 
     public static final String CLINIC_INACTIVE_ERROR_CODE = "CLINIC_INACTIVE";
+    public static final String APPOINTMENT_RESOLVED_ERROR_CODE = "APPOINTMENT_RESOLVED";
 
     /** Pause between sends; injectable so tests verify pacing without sleeping. */
     @FunctionalInterface
@@ -48,7 +52,7 @@ public class NotificationDispatcher {
     }
 
     /** What one dispatch run did. */
-    public record DispatchResult(int claimed, int sent, int retryScheduled, int failed) {
+    public record DispatchResult(int claimed, int sent, int retryScheduled, int failed, int skipped) {
     }
 
     private final NotificationOutboxRepository outbox;
@@ -85,8 +89,9 @@ public class NotificationDispatcher {
         try {
             DispatchResult result = dispatchDue();
             if (result.claimed() > 0) {
-                LOG.info("Notification dispatch: claimed={} sent={} retry={} failed={}",
-                        result.claimed(), result.sent(), result.retryScheduled(), result.failed());
+                LOG.info("Notification dispatch: claimed={} sent={} retry={} failed={} skipped={}",
+                        result.claimed(), result.sent(), result.retryScheduled(),
+                        result.failed(), result.skipped());
             }
         } catch (RuntimeException e) {
             // Claimed rows stay SENDING and become claimable again once stale;
@@ -107,6 +112,7 @@ public class NotificationDispatcher {
         int sent = 0;
         int retryScheduled = 0;
         int failed = 0;
+        int skipped = 0;
         long intervalMillis = properties.sendIntervalMillis();
         for (int i = 0; i < claimed.size(); i++) {
             if (i > 0 && intervalMillis > 0) {
@@ -124,14 +130,27 @@ public class NotificationDispatcher {
                 case SENT -> sent++;
                 case RETRY -> retryScheduled++;
                 case FAILED -> failed++;
+                case SKIPPED -> skipped++;
             }
         }
-        return new DispatchResult(claimed.size(), sent, retryScheduled, failed);
+        return new DispatchResult(claimed.size(), sent, retryScheduled, failed, skipped);
     }
 
-    private enum OneResult { SENT, RETRY, FAILED }
+    private enum OneResult { SENT, RETRY, FAILED, SKIPPED }
 
     private OneResult dispatchOne(Entry entry) {
+        if (!outbox.isAwaitingPatientDecision(entry)) {
+            // The patient already rescheduled/cancelled (or staff closed the
+            // appointment) after this notice was queued; sending now would
+            // be a stale duplicate. Recorded SKIPPED, not a failure, so it
+            // never lands on the receptionist follow-up list.
+            outbox.markSkipped(entry.id(), APPOINTMENT_RESOLVED_ERROR_CODE,
+                    "Appointment " + entry.appointmentId()
+                            + " no longer awaits a patient decision; notice not sent");
+            LOG.info("Notification {} ({}) skipped: appointment {} already decided",
+                    entry.id(), entry.kind(), entry.appointmentId());
+            return OneResult.SKIPPED;
+        }
         Optional<Clinic> clinic = clinics.findActiveById(entry.clinicId());
         if (clinic.isEmpty()) {
             outbox.markFailed(entry.id(), CLINIC_INACTIVE_ERROR_CODE,
