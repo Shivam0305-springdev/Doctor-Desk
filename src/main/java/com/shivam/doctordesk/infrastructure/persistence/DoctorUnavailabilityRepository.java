@@ -60,6 +60,25 @@ public class DoctorUnavailabilityRepository {
         public boolean covers(LocalTime time) {
             return isFullDay() || (!time.isBefore(fromTime) && time.isBefore(toTime));
         }
+
+        /**
+         * True when this record overlaps the half-open clinic-local range
+         * {@code [start, end)} on its date: always for a full-day record,
+         * and for a partial record whenever the ranges share more than a
+         * boundary instant (a range ending exactly at {@code fromTime} or
+         * starting exactly at {@code toTime} does not overlap). This is the
+         * same overlap rule the window-blocking SQL applies, shared with
+         * daily slot generation (issue #22) so both agree on which windows
+         * an unavailability covers.
+         */
+        public boolean overlaps(LocalTime start, LocalTime end) {
+            Objects.requireNonNull(start, "start");
+            Objects.requireNonNull(end, "end");
+            if (!start.isBefore(end)) {
+                throw new IllegalArgumentException("start must be before end");
+            }
+            return isFullDay() || (start.isBefore(toTime) && end.isAfter(fromTime));
+        }
     }
 
     /** Validates the full-day / partial-range rule shared with the DB constraint. */
