@@ -1,0 +1,269 @@
+package com.shivam.doctordesk.admin;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.validation.beanvalidation.LocalValidatorFactoryBean;
+
+import com.shivam.doctordesk.booking.DoctorNotInClinicException;
+import com.shivam.doctordesk.booking.UnavailabilityNotFoundException;
+import com.shivam.doctordesk.booking.UnavailabilityService;
+import com.shivam.doctordesk.booking.UnavailabilityService.Confirmation;
+import com.shivam.doctordesk.booking.UnavailabilityService.Preview;
+import com.shivam.doctordesk.common.JsonSupport;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
+import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.DoctorUnavailability;
+import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
+import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Status;
+
+import tools.jackson.databind.ObjectMapper;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/**
+ * Admin API tests (issue #14) through MockMvc with the real API-key
+ * interceptor, bean validation and ProblemDetail error handler wired, and the
+ * service/clinic repositories mocked: auth, clinic/doctor scoping, request
+ * validation, preview counts and idempotent confirmation responses.
+ */
+class AdminUnavailabilityControllerTests {
+
+    private static final String API_KEY = "test-admin-key";
+    private static final UUID CLINIC_ID = UUID.randomUUID();
+    private static final UUID DOCTOR_ID = UUID.randomUUID();
+    private static final UUID UNAVAILABILITY_ID = UUID.randomUUID();
+    private static final UUID WINDOW_ID = UUID.randomUUID();
+    private static final UUID APPOINTMENT_ID = UUID.randomUUID();
+    private static final LocalDate DATE = LocalDate.now(ZoneId.of("Asia/Kolkata")).plusDays(7);
+    private static final String BASE = "/api/admin/clinics/" + CLINIC_ID + "/doctor-unavailability";
+
+    private UnavailabilityService service;
+    private ClinicRepository clinics;
+    private MockMvc mvc;
+
+    @BeforeEach
+    void setUp() {
+        service = mock(UnavailabilityService.class);
+        clinics = mock(ClinicRepository.class);
+        when(clinics.findActiveById(CLINIC_ID)).thenReturn(Optional.of(
+                new Clinic(CLINIC_ID, "Clinic", "pn-1", "+919800000000", ZoneId.of("Asia/Kolkata"), 15)));
+        LocalValidatorFactoryBean validator = new LocalValidatorFactoryBean();
+        validator.afterPropertiesSet();
+        mvc = MockMvcBuilders
+                .standaloneSetup(new AdminUnavailabilityController(service, clinics))
+                .setControllerAdvice(new AdminApiExceptionHandler())
+                .setValidator(validator)
+                .addInterceptors(new AdminApiKeyInterceptor(
+                        new JsonSupport(new ObjectMapper()), API_KEY))
+                .build();
+    }
+
+    private DoctorUnavailability record(Status status) {
+        return new DoctorUnavailability(UNAVAILABILITY_ID, CLINIC_ID, DOCTOR_ID, DATE,
+                null, null, Kind.LEAVE, "family function", status, "receptionist-1",
+                Instant.parse("2026-12-26T10:00:00Z"), Instant.parse("2026-12-26T10:00:00Z"));
+    }
+
+    private Preview preview() {
+        return new Preview(record(Status.DRAFT), List.of(WINDOW_ID), List.of(APPOINTMENT_ID), 1, 1);
+    }
+
+    private String createBody() {
+        return """
+                {"doctorId":"%s","unavailableDate":"%s","kind":"LEAVE","reasonInternal":"family function"}
+                """.formatted(DOCTOR_ID, DATE);
+    }
+
+    @Test
+    void createPreviewReturns201WithAffectedPatientCount() throws Exception {
+        when(service.createPreview(eq(CLINIC_ID), eq(DOCTOR_ID), eq(DATE), isNull(), isNull(),
+                eq(Kind.LEAVE), eq("family function"), eq("receptionist-1"))).thenReturn(preview());
+
+        mvc.perform(post(BASE)
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY)
+                        .header(AdminUnavailabilityController.ACTOR_HEADER, "receptionist-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createBody()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").value(UNAVAILABILITY_ID.toString()))
+                .andExpect(jsonPath("$.status").value("DRAFT"))
+                .andExpect(jsonPath("$.fullDay").value(true))
+                .andExpect(jsonPath("$.affectedPatientCount").value(1))
+                .andExpect(jsonPath("$.affectedAppointmentIds[0]").value(APPOINTMENT_ID.toString()))
+                .andExpect(jsonPath("$.affectedWindowCount").value(1));
+    }
+
+    @Test
+    void createPreviewDefaultsActorAndAcceptsPartialRange() throws Exception {
+        when(service.createPreview(any(), any(), any(), eq(LocalTime.of(10, 30)), eq(LocalTime.of(12, 0)),
+                eq(Kind.BREAK), isNull(), eq("admin-api"))).thenReturn(preview());
+
+        mvc.perform(post(BASE)
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"doctorId":"%s","unavailableDate":"%s","fromTime":"10:30","toTime":"12:00","kind":"BREAK"}
+                                """.formatted(DOCTOR_ID, DATE)))
+                .andExpect(status().isCreated());
+        verify(service).createPreview(any(), any(), any(), any(), any(), any(), any(), eq("admin-api"));
+    }
+
+    @Test
+    void missingOrWrongApiKeyIs401ProblemJsonAndServiceIsNotCalled() throws Exception {
+        mvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON).content(createBody()))
+                .andExpect(status().isUnauthorized())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(401))
+                .andExpect(jsonPath("$.title").value("Unauthorized"));
+        mvc.perform(post(BASE)
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, "wrong-key")
+                        .contentType(MediaType.APPLICATION_JSON).content(createBody()))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void unknownClinicIs404() throws Exception {
+        UUID unknown = UUID.randomUUID();
+        when(clinics.findActiveById(unknown)).thenReturn(Optional.empty());
+
+        mvc.perform(post("/api/admin/clinics/" + unknown + "/doctor-unavailability")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content(createBody()))
+                .andExpect(status().isNotFound())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(404));
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void doctorOutsideClinicIs404() throws Exception {
+        when(service.createPreview(any(), any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new DoctorNotInClinicException("doctor is not an active doctor of clinic"));
+
+        mvc.perform(post(BASE)
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content(createBody()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.detail").value("doctor is not an active doctor of clinic"));
+    }
+
+    @Test
+    void invalidRequestsAre400ProblemJson() throws Exception {
+        // Partial range with only one bound, reversed range, missing fields, past date, malformed JSON.
+        String[] bodies = {
+                """
+                {"doctorId":"%s","unavailableDate":"%s","fromTime":"10:30","kind":"BREAK"}""".formatted(DOCTOR_ID, DATE),
+                """
+                {"doctorId":"%s","unavailableDate":"%s","fromTime":"12:00","toTime":"10:30","kind":"BREAK"}""".formatted(DOCTOR_ID, DATE),
+                """
+                {"unavailableDate":"%s","kind":"BREAK"}""".formatted(DATE),
+                """
+                {"doctorId":"%s","unavailableDate":"%s","kind":"LEAVE"}""".formatted(
+                        DOCTOR_ID, DATE.minusDays(30)),
+                "{not json"};
+        for (String body : bodies) {
+            mvc.perform(post(BASE)
+                            .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY)
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                    .andExpect(jsonPath("$.status").value(400));
+        }
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void previewEndpointRepreviewsDraft() throws Exception {
+        when(service.applyPreview(CLINIC_ID, UNAVAILABILITY_ID)).thenReturn(preview());
+
+        mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/preview")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("DRAFT"))
+                .andExpect(jsonPath("$.affectedPatientCount").value(1));
+    }
+
+    @Test
+    void previewOfConfirmedRecordIs409AndUnknownIdIs404() throws Exception {
+        when(service.applyPreview(CLINIC_ID, UNAVAILABILITY_ID))
+                .thenThrow(new IllegalStateException("only a DRAFT unavailability can be previewed"));
+        mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/preview")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409));
+
+        UUID unknown = UUID.randomUUID();
+        when(service.applyPreview(CLINIC_ID, unknown))
+                .thenThrow(new UnavailabilityNotFoundException("not found in clinic"));
+        mvc.perform(post(BASE + "/" + unknown + "/preview")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void confirmReturnsClearResultAndRepeatIsIdempotent() throws Exception {
+        when(service.confirm(CLINIC_ID, UNAVAILABILITY_ID))
+                .thenReturn(new Confirmation(record(Status.CONFIRMED), List.of(APPOINTMENT_ID), false))
+                .thenReturn(new Confirmation(record(Status.CONFIRMED), List.of(APPOINTMENT_ID), true));
+
+        mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/confirm")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.confirmed").value(true))
+                .andExpect(jsonPath("$.alreadyConfirmed").value(false))
+                .andExpect(jsonPath("$.status").value("CONFIRMED"))
+                .andExpect(jsonPath("$.affectedPatientCount").value(1));
+        mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/confirm")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.alreadyConfirmed").value(true))
+                .andExpect(jsonPath("$.affectedPatientCount").value(1));
+    }
+
+    @Test
+    void confirmUnknownIdIs404AndClosedIs409() throws Exception {
+        UUID unknown = UUID.randomUUID();
+        when(service.confirm(CLINIC_ID, unknown))
+                .thenThrow(new UnavailabilityNotFoundException("not found in clinic"));
+        mvc.perform(post(BASE + "/" + unknown + "/confirm")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isNotFound());
+
+        when(service.confirm(CLINIC_ID, UNAVAILABILITY_ID))
+                .thenThrow(new IllegalStateException("is CLOSED and cannot be confirmed"));
+        mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/confirm")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void malformedClinicIdIs400() throws Exception {
+        mvc.perform(post("/api/admin/clinics/not-a-uuid/doctor-unavailability")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content(createBody()))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(service);
+    }
+}

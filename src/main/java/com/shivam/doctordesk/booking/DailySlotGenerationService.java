@@ -33,8 +33,8 @@ import com.shivam.doctordesk.infrastructure.persistence.SlotWindowRepository;
  *   <li>The doctor must be an active doctor of the clinic, and the schedule
  *       must have unique window codes and no overlapping windows.</li>
  *   <li>A window that overlaps an <em>open</em> unavailability record for the
- *       doctor on that date (status {@code DRAFT} or {@code NOTIFIED}, i.e.
- *       anything not {@code CLOSED}) is skipped entirely: a partial-day record
+ *       doctor on that date (status {@code DRAFT}, {@code CONFIRMED} or
+ *       {@code NOTIFIED}, i.e. anything not {@code CLOSED}) is skipped entirely: a partial-day record
  *       skips only the windows it overlaps, including ones it only partly
  *       covers, and a full-day record skips the whole date. Windows that only
  *       touch the range at a boundary (ending exactly when it starts, or

@@ -57,12 +57,31 @@ class DoctorUnavailabilityMigrationUnitTests {
         for (Kind kind : Kind.values()) {
             assertThat(sql).contains("'" + kind.name() + "'");
         }
+        // CONFIRMED arrived in V6 (issue #14); every other status is in V5.
         for (Status status : Status.values()) {
-            assertThat(sql).contains("'" + status.name() + "'");
+            if (status != Status.CONFIRMED) {
+                assertThat(sql).contains("'" + status.name() + "'");
+            }
         }
         assertThat(sql).contains("chk_unavailability_kind");
         assertThat(sql).contains("chk_unavailability_status");
         assertThat(sql).contains("idx_doctor_unavailability_doctor_date");
+    }
+
+    @Test
+    void v6AddsConfirmedStatusForStaffConfirmation() throws IOException {
+        String sql;
+        try (InputStream in = DoctorUnavailabilityMigrationUnitTests.class
+                .getResourceAsStream("/db/migration/V6__unavailability_confirmed_status.sql")) {
+            assertThat(in).as("V6 migration on classpath").isNotNull();
+            sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+
+        assertThat(sql).contains("ALTER TABLE t_doctor_unavailability");
+        assertThat(sql).contains("DROP CONSTRAINT chk_unavailability_status");
+        for (Status status : Status.values()) {
+            assertThat(sql).contains("'" + status.name() + "'");
+        }
     }
 
     @Test

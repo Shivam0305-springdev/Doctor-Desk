@@ -35,8 +35,14 @@ public class DoctorUnavailabilityRepository {
         BREAK, LEAVE
     }
 
+    /**
+     * Lifecycle: {@code DRAFT} (previewed, nothing sent) -&gt; {@code CONFIRMED}
+     * (staff explicitly confirmed, issue #14; notification enqueue/dispatch is
+     * issue #16) -&gt; {@code NOTIFIED} (patients notified) -&gt; {@code CLOSED}.
+     * Anything except {@code CLOSED} is open and still blocks bookings.
+     */
     public enum Status {
-        DRAFT, NOTIFIED, CLOSED
+        DRAFT, CONFIRMED, NOTIFIED, CLOSED
     }
 
     public record DoctorUnavailability(UUID id, UUID clinicId, UUID doctorId, LocalDate unavailableDate,
@@ -279,6 +285,28 @@ public class DoctorUnavailabilityRepository {
                 .param("to", record.toTime(), Types.TIME)
                 .query(UUID.class)
                 .list();
+    }
+
+    /**
+     * Moves a record from one status to another only if it is still in the
+     * expected status; returns false when no such record exists in the clinic
+     * or it has already moved on. This conditional update is what makes a
+     * repeated confirmation a no-op instead of a second transition.
+     */
+    public boolean transitionStatus(UUID clinicId, UUID id, Status from, Status to) {
+        Objects.requireNonNull(from, "from");
+        Objects.requireNonNull(to, "to");
+        int updated = jdbc.sql("""
+                        UPDATE t_doctor_unavailability
+                        SET status = :to, updated_at = NOW()
+                        WHERE clinic_id = :c AND id = :id AND status = :from
+                        """)
+                .param("to", to.name())
+                .param("from", from.name())
+                .param("c", clinicId)
+                .param("id", id)
+                .update();
+        return updated > 0;
     }
 
     /** Moves a record to a new status; returns false when no such record exists in the clinic. */

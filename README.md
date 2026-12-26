@@ -191,6 +191,7 @@ All secrets come from environment variables. Never commit them.
 | `DB_NAME` | PostgreSQL database name (default: `doctorDesk`) |
 | `DB_USERNAME` | PostgreSQL username (default: `postgres`) |
 | `DB_PASSWORD` | PostgreSQL password (required) |
+| `ADMIN_API_KEY` | Shared key for the pilot admin API (`X-Admin-Api-Key` header); when unset the admin endpoints reject every request |
 
 ```yaml
 # application.yaml
@@ -207,6 +208,40 @@ whatsapp:
 ```
 
 Environment variables are read at **startup**. Restart the app after changing any of them.
+
+### Admin API: doctor unavailability (pilot)
+
+Clinic staff mark a doctor unavailable through the admin API. Every request
+needs the `X-Admin-Api-Key` header (optional `X-Admin-Actor` is recorded as
+`created_by`). Creating/previewing sends **no** patient message; it blocks
+the affected slot windows, marks eligible appointments
+`RESCHEDULE_REQUIRED`, and returns how many patients are affected. Staff then
+explicitly confirm; confirmation is idempotent, so repeating it changes
+nothing and cannot create duplicate notifications.
+
+```bash
+# 1. Create a draft + preview impact (201). Omit fromTime/toTime for a full day.
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/doctor-unavailability" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "X-Admin-Actor: receptionist-1" \
+  -H "Content-Type: application/json" \
+  -d '{"doctorId":"<doctorId>","unavailableDate":"2026-12-28","kind":"LEAVE","reasonInternal":"family function"}'
+# -> {"id":"...","status":"DRAFT","affectedPatientCount":2,...}
+
+# 2. Re-preview a draft if needed
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/doctor-unavailability/<id>/preview" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+
+# 3. Explicitly confirm (safe to retry; repeats return "alreadyConfirmed": true)
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/doctor-unavailability/<id>/confirm" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+# -> {"status":"CONFIRMED","confirmed":true,"alreadyConfirmed":false,"affectedPatientCount":2,...}
+```
+
+Errors are RFC 9457 `application/problem+json`: `400` invalid date/time
+range or body, `401` missing/wrong API key, `404` unknown clinic, doctor not
+in the clinic, or unknown unavailability id, `409` wrong state for the action
+(e.g. previewing after confirmation). Patient notification enqueue/dispatch
+is a separate step (issues #16/#23); a `CONFIRMED` record is what it consumes.
 
 ---
 

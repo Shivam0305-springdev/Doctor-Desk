@@ -1,0 +1,184 @@
+package com.shivam.doctordesk.admin;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.util.List;
+import java.util.UUID;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import com.shivam.doctordesk.booking.UnavailabilityService;
+import com.shivam.doctordesk.booking.UnavailabilityService.Confirmation;
+import com.shivam.doctordesk.booking.UnavailabilityService.Preview;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
+import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
+import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.DoctorUnavailability;
+import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
+import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Status;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
+
+/**
+ * Admin API for the doctor-unavailability workflow (issue #14, parent #13):
+ * clinic staff create a draft unavailability, preview exactly how many
+ * patients it affects, and then explicitly confirm it.
+ *
+ * <pre>
+ * POST /api/admin/clinics/{clinicId}/doctor-unavailability            create draft + preview (201)
+ * POST /api/admin/clinics/{clinicId}/doctor-unavailability/{id}/preview  re-preview a draft (200)
+ * POST /api/admin/clinics/{clinicId}/doctor-unavailability/{id}/confirm  explicit confirmation (200)
+ * </pre>
+ *
+ * <p>Every endpoint requires the admin API key (see
+ * {@link AdminApiKeyInterceptor}). Creating or previewing sends no patient
+ * message; the preview response carries the affected-patient count staff
+ * confirm against. Confirmation is idempotent — repeating it returns the
+ * same result with {@code alreadyConfirmed: true} and changes nothing, so a
+ * duplicate request cannot create duplicate notifications when the
+ * notification outbox (issue #16) consumes the confirmation.
+ *
+ * <p>Clinic and doctor access is validated on every call: the clinic must
+ * exist and be active, the doctor must be an active doctor of that clinic,
+ * and an unavailability id from another clinic is reported as not found.
+ * Errors are RFC 9457 {@code application/problem+json} (see
+ * {@link AdminApiExceptionHandler}).
+ */
+@RestController
+@RequestMapping("/api/admin/clinics/{clinicId}/doctor-unavailability")
+public class AdminUnavailabilityController {
+
+    /** Optional staff identifier recorded as {@code created_by} for audit. */
+    public static final String ACTOR_HEADER = "X-Admin-Actor";
+    private static final String DEFAULT_ACTOR = "admin-api";
+    private static final int MAX_ACTOR_LENGTH = 100;
+
+    private final UnavailabilityService unavailability;
+    private final ClinicRepository clinics;
+
+    public AdminUnavailabilityController(UnavailabilityService unavailability, ClinicRepository clinics) {
+        this.unavailability = unavailability;
+        this.clinics = clinics;
+    }
+
+    /**
+     * Create-draft request. A null {@code fromTime}/{@code toTime} pair means
+     * the full day; a partial range needs both, with {@code fromTime} before
+     * {@code toTime} (clinic-local times on {@code unavailableDate}).
+     * {@code reasonInternal} is staff-only and is never sent to patients.
+     */
+    public record CreateUnavailabilityRequest(
+            @NotNull UUID doctorId,
+            @NotNull LocalDate unavailableDate,
+            LocalTime fromTime,
+            LocalTime toTime,
+            @NotNull Kind kind,
+            @Size(max = 1000) String reasonInternal) {
+
+        @AssertTrue(message = "fromTime and toTime must both be null (full day) or both be set with fromTime before toTime")
+        public boolean isTimeRangeValid() {
+            if (fromTime == null || toTime == null) {
+                return fromTime == null && toTime == null;
+            }
+            return fromTime.isBefore(toTime);
+        }
+    }
+
+    /** Preview result: the draft plus the impact staff are about to confirm. */
+    public record UnavailabilityPreviewResponse(
+            UUID id, UUID clinicId, UUID doctorId, LocalDate unavailableDate,
+            LocalTime fromTime, LocalTime toTime, boolean fullDay, Kind kind, Status status,
+            String reasonInternal, String createdBy, Instant createdAt, Instant updatedAt,
+            int affectedWindowCount, List<UUID> affectedWindowIds,
+            int affectedPatientCount, List<UUID> affectedAppointmentIds,
+            int newlyBlockedWindowCount, int newlyMarkedAppointmentCount) {
+
+        static UnavailabilityPreviewResponse from(Preview preview) {
+            DoctorUnavailability record = preview.unavailability();
+            return new UnavailabilityPreviewResponse(
+                    record.id(), record.clinicId(), record.doctorId(), record.unavailableDate(),
+                    record.fromTime(), record.toTime(), record.isFullDay(), record.kind(), record.status(),
+                    record.reasonInternal(), record.createdBy(), record.createdAt(), record.updatedAt(),
+                    preview.affectedWindowCount(), preview.affectedWindowIds(),
+                    preview.affectedAppointmentCount(), preview.affectedAppointmentIds(),
+                    preview.newlyBlockedWindowCount(), preview.newlyMarkedAppointmentCount());
+        }
+    }
+
+    /** Confirmation result; {@code alreadyConfirmed} marks an idempotent repeat. */
+    public record UnavailabilityConfirmationResponse(
+            UUID id, UUID clinicId, UUID doctorId, LocalDate unavailableDate,
+            LocalTime fromTime, LocalTime toTime, boolean fullDay, Kind kind, Status status,
+            boolean confirmed, boolean alreadyConfirmed,
+            int affectedPatientCount, List<UUID> affectedAppointmentIds,
+            Instant createdAt, Instant updatedAt) {
+
+        static UnavailabilityConfirmationResponse from(Confirmation confirmation) {
+            DoctorUnavailability record = confirmation.unavailability();
+            return new UnavailabilityConfirmationResponse(
+                    record.id(), record.clinicId(), record.doctorId(), record.unavailableDate(),
+                    record.fromTime(), record.toTime(), record.isFullDay(), record.kind(), record.status(),
+                    true, confirmation.alreadyConfirmed(),
+                    confirmation.affectedAppointmentCount(), confirmation.affectedAppointmentIds(),
+                    record.createdAt(), record.updatedAt());
+        }
+    }
+
+    @PostMapping
+    public ResponseEntity<UnavailabilityPreviewResponse> createPreview(
+            @PathVariable UUID clinicId,
+            @RequestHeader(value = ACTOR_HEADER, required = false) String actor,
+            @Valid @RequestBody CreateUnavailabilityRequest request) {
+        Clinic clinic = requireActiveClinic(clinicId);
+        if (request.unavailableDate().isBefore(LocalDate.now(clinic.zone()))) {
+            throw new IllegalArgumentException(
+                    "unavailableDate " + request.unavailableDate() + " is in the past for clinic " + clinicId);
+        }
+        Preview preview = unavailability.createPreview(clinicId, request.doctorId(),
+                request.unavailableDate(), request.fromTime(), request.toTime(),
+                request.kind(), request.reasonInternal(), actorOrDefault(actor));
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(UnavailabilityPreviewResponse.from(preview));
+    }
+
+    @PostMapping("/{unavailabilityId}/preview")
+    public UnavailabilityPreviewResponse preview(@PathVariable UUID clinicId,
+                                                 @PathVariable UUID unavailabilityId) {
+        requireActiveClinic(clinicId);
+        return UnavailabilityPreviewResponse.from(unavailability.applyPreview(clinicId, unavailabilityId));
+    }
+
+    @PostMapping("/{unavailabilityId}/confirm")
+    public UnavailabilityConfirmationResponse confirm(@PathVariable UUID clinicId,
+                                                      @PathVariable UUID unavailabilityId) {
+        requireActiveClinic(clinicId);
+        return UnavailabilityConfirmationResponse.from(unavailability.confirm(clinicId, unavailabilityId));
+    }
+
+    private Clinic requireActiveClinic(UUID clinicId) {
+        return clinics.findActiveById(clinicId)
+                .orElseThrow(() -> new ClinicNotFoundException(
+                        "clinic " + clinicId + " not found or not active"));
+    }
+
+    private static String actorOrDefault(String actor) {
+        if (actor == null || actor.isBlank()) {
+            return DEFAULT_ACTOR;
+        }
+        String trimmed = actor.trim();
+        if (trimmed.length() > MAX_ACTOR_LENGTH) {
+            throw new IllegalArgumentException(ACTOR_HEADER + " must be at most " + MAX_ACTOR_LENGTH + " characters");
+        }
+        return trimmed;
+    }
+}

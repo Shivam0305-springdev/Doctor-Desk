@@ -36,6 +36,18 @@ public class ClinicRepository {
                 .optional();
     }
 
+    /** An active clinic by id; empty for an unknown or deactivated clinic. */
+    public Optional<Clinic> findActiveById(UUID clinicId) {
+        return jdbc.sql("""
+                        SELECT id, name, wa_phone_number_id, wa_display_phone, timezone, slot_duration_mins
+                        FROM t_clinic_master
+                        WHERE id = :c AND is_active = TRUE
+                        """)
+                .param("c", clinicId)
+                .query(ClinicRepository::mapClinic)
+                .optional();
+    }
+
     public List<Doctor> findActiveDoctors(UUID clinicId) {
         return jdbc.sql("""
                         SELECT id, name, specialization

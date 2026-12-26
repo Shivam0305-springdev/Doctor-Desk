@@ -428,7 +428,7 @@ class DailySlotGenerationServiceTests {
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     CONSTRAINT chk_unavailability_kind CHECK (kind IN ('BREAK', 'LEAVE')),
-                    CONSTRAINT chk_unavailability_status CHECK (status IN ('DRAFT', 'NOTIFIED', 'CLOSED')),
+                    CONSTRAINT chk_unavailability_status CHECK (status IN ('DRAFT', 'CONFIRMED', 'NOTIFIED', 'CLOSED')),
                     CONSTRAINT chk_unavailability_time_range CHECK (
                         (from_time IS NULL AND to_time IS NULL)
                         OR (from_time IS NOT NULL AND to_time IS NOT NULL AND from_time < to_time)))
