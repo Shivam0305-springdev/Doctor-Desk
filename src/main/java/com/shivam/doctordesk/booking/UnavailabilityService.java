@@ -28,9 +28,15 @@ import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepo
  * appointment is ever cancelled silently.
  *
  * <p>The returned {@link Preview} carries the counts and affected
- * appointment identifiers staff need for the confirmation step. This service
- * sends no notification; notifying patients is a later, separately confirmed
- * step, so the record stays {@code DRAFT} until then.
+ * appointment identifiers staff need for the confirmation step. Previewing
+ * sends no notification and the record stays {@code DRAFT} until staff
+ * explicitly {@link #confirm confirm} it (issue #14). Confirmation records
+ * the staff decision exactly once ({@code DRAFT} -&gt; {@code CONFIRMED});
+ * enqueueing and dispatching the patient notifications is the separate
+ * outbox step of issue #16 (template: issue #23), which moves a
+ * {@code CONFIRMED} record to {@code NOTIFIED}. Because the transition can
+ * happen only once, a duplicate or retried confirmation can never trigger a
+ * second round of notifications.
  *
  * <p>Windows are deactivated before appointments are inspected. The window
  * update takes the row locks that a concurrent booking's seat update also
@@ -81,6 +87,35 @@ public class UnavailabilityService {
         }
     }
 
+    /**
+     * Result of the explicit staff confirmation step.
+     *
+     * @param unavailability         the record after confirmation
+     *                               ({@code CONFIRMED}, or {@code NOTIFIED} when a
+     *                               repeat confirmation arrives after patients
+     *                               were already notified)
+     * @param affectedAppointmentIds appointments now {@code RESCHEDULE_REQUIRED}
+     *                               in the affected windows; these are the
+     *                               patients the notification step will contact
+     * @param alreadyConfirmed       true when this call was a duplicate/retry
+     *                               and changed nothing
+     */
+    public record Confirmation(DoctorUnavailability unavailability,
+                               List<UUID> affectedAppointmentIds,
+                               boolean alreadyConfirmed) {
+
+        public Confirmation {
+            Objects.requireNonNull(unavailability, "unavailability");
+            affectedAppointmentIds = List.copyOf(
+                    Objects.requireNonNull(affectedAppointmentIds, "affectedAppointmentIds"));
+        }
+
+        /** Patients staff confirmed notifying. */
+        public int affectedAppointmentCount() {
+            return affectedAppointmentIds.size();
+        }
+    }
+
     private final DoctorUnavailabilityRepository unavailability;
     private final ClinicRepository clinics;
 
@@ -108,7 +143,7 @@ public class UnavailabilityService {
         Objects.requireNonNull(unavailableDate, "unavailableDate");
         Objects.requireNonNull(kind, "kind");
         if (clinics.findDoctor(clinicId, doctorId).isEmpty()) {
-            throw new IllegalArgumentException(
+            throw new DoctorNotInClinicException(
                     "doctor " + doctorId + " is not an active doctor of clinic " + clinicId);
         }
         DoctorUnavailability record = unavailability.insert(clinicId, doctorId, unavailableDate,
@@ -132,7 +167,7 @@ public class UnavailabilityService {
         Objects.requireNonNull(clinicId, "clinicId");
         Objects.requireNonNull(unavailabilityId, "unavailabilityId");
         DoctorUnavailability record = unavailability.findByIdForUpdate(clinicId, unavailabilityId)
-                .orElseThrow(() -> new IllegalArgumentException(
+                .orElseThrow(() -> new UnavailabilityNotFoundException(
                         "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
         if (record.status() != Status.DRAFT) {
             throw new IllegalStateException(
@@ -140,6 +175,56 @@ public class UnavailabilityService {
                             + "; only a DRAFT unavailability can be previewed");
         }
         return applyImpact(record);
+    }
+
+    /**
+     * Records the explicit staff confirmation of a previewed unavailability:
+     * {@code DRAFT} -&gt; {@code CONFIRMED}, exactly once. The impact is applied
+     * first (in the same transaction), so confirming a draft that was created
+     * without a preview, or whose windows gained eligible appointments since
+     * the preview, still blocks the windows and marks the appointments before
+     * the confirmation is recorded.
+     *
+     * <p>Safe to retry: confirming an already {@code CONFIRMED} (or already
+     * {@code NOTIFIED}) record changes nothing and returns the same affected
+     * appointments with {@code alreadyConfirmed} set, so a double click or a
+     * retried request cannot create duplicate notifications when the
+     * notification step (issue #16) consumes the confirmation. The row lock
+     * plus the conditional status transition serialise concurrent confirms.
+     *
+     * <p>No patient message is sent or enqueued here; that is issue #16,
+     * after the WhatsApp template of issue #23.
+     *
+     * @throws UnavailabilityNotFoundException if no such unavailability exists in the clinic
+     * @throws IllegalStateException           if the record is {@code CLOSED}
+     */
+    @Transactional
+    public Confirmation confirm(UUID clinicId, UUID unavailabilityId) {
+        Objects.requireNonNull(clinicId, "clinicId");
+        Objects.requireNonNull(unavailabilityId, "unavailabilityId");
+        DoctorUnavailability record = unavailability.findByIdForUpdate(clinicId, unavailabilityId)
+                .orElseThrow(() -> new UnavailabilityNotFoundException(
+                        "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
+        return switch (record.status()) {
+            case CONFIRMED, NOTIFIED -> new Confirmation(record,
+                    unavailability.findRescheduleRequiredAppointmentIds(record), true);
+            case CLOSED -> throw new IllegalStateException(
+                    "unavailability " + unavailabilityId + " is CLOSED and cannot be confirmed");
+            case DRAFT -> {
+                Preview preview = applyImpact(record);
+                if (!unavailability.transitionStatus(clinicId, unavailabilityId,
+                        Status.DRAFT, Status.CONFIRMED)) {
+                    // Unreachable while the row lock is held; fail loudly rather
+                    // than report a confirmation that was not recorded.
+                    throw new IllegalStateException(
+                            "unavailability " + unavailabilityId + " changed status during confirmation");
+                }
+                DoctorUnavailability confirmed = unavailability.findById(clinicId, unavailabilityId)
+                        .orElseThrow(() -> new UnavailabilityNotFoundException(
+                                "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
+                yield new Confirmation(confirmed, preview.affectedAppointmentIds(), false);
+            }
+        };
     }
 
     /**

@@ -18,6 +18,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
 
+import com.shivam.doctordesk.booking.UnavailabilityService.Confirmation;
 import com.shivam.doctordesk.booking.UnavailabilityService.Preview;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
@@ -324,6 +325,84 @@ class UnavailabilityServiceTests {
                 .isInstanceOf(NullPointerException.class);
     }
 
+
+    @Test
+    void confirmRecordsStaffDecisionExactlyOnceAndRepeatIsIdempotent() {
+        UUID win = window(DOCTOR, DATE, "MORNING", 9, 10);
+        UUID booked = appointment(win, AppointmentStatus.BOOKED_EXPECTED, 1);
+        UUID confirmedAppt = appointment(win, AppointmentStatus.CONFIRMED, 2);
+        Preview preview = service.createPreview(CLINIC, DOCTOR, DATE, null, null,
+                Kind.LEAVE, "family function", "receptionist-1");
+        UUID id = preview.unavailability().id();
+        assertThat(preview.unavailability().status()).isEqualTo(Status.DRAFT);
+
+        Confirmation first = service.confirm(CLINIC, id);
+        long versionAfterConfirm = windowVersion(win);
+        Confirmation repeat = service.confirm(CLINIC, id);
+
+        assertThat(first.alreadyConfirmed()).isFalse();
+        assertThat(first.unavailability().status()).isEqualTo(Status.CONFIRMED);
+        assertThat(first.affectedAppointmentIds()).containsExactly(booked, confirmedAppt);
+        assertThat(first.affectedAppointmentCount()).isEqualTo(2);
+        // Duplicate confirmation: same result, nothing changes again.
+        assertThat(repeat.alreadyConfirmed()).isTrue();
+        assertThat(repeat.unavailability().status()).isEqualTo(Status.CONFIRMED);
+        assertThat(repeat.affectedAppointmentIds()).isEqualTo(first.affectedAppointmentIds());
+        assertThat(windowVersion(win)).isEqualTo(versionAfterConfirm);
+        assertThat(unavailability.findById(CLINIC, id))
+                .get().extracting(DoctorUnavailability::status).isEqualTo(Status.CONFIRMED);
+        assertThat(statusOf(booked)).isEqualTo(AppointmentStatus.RESCHEDULE_REQUIRED);
+    }
+
+    @Test
+    void confirmAppliesImpactForDraftCreatedWithoutPreview() {
+        UUID win = window(DOCTOR, DATE, "MORNING", 9, 10);
+        UUID appt = appointment(win, AppointmentStatus.BOOKED_EXPECTED, 1);
+        DoctorUnavailability draft = unavailability.insert(CLINIC, DOCTOR, DATE, null, null,
+                Kind.BREAK, null, "receptionist-1");
+
+        Confirmation confirmation = service.confirm(CLINIC, draft.id());
+
+        assertThat(confirmation.alreadyConfirmed()).isFalse();
+        assertThat(confirmation.affectedAppointmentIds()).containsExactly(appt);
+        assertWindowState(win, false, false, SlotWindowStatus.BLOCKED);
+        assertThat(statusOf(appt)).isEqualTo(AppointmentStatus.RESCHEDULE_REQUIRED);
+    }
+
+    @Test
+    void confirmAfterNotificationIsStillIdempotentAndClosedIsRejected() {
+        UUID win = window(DOCTOR, DATE, "MORNING", 9, 10);
+        UUID appt = appointment(win, AppointmentStatus.RESCHEDULE_REQUIRED, 1);
+        DoctorUnavailability notified = unavailability.insert(CLINIC, DOCTOR, DATE, null, null,
+                Kind.BREAK, null, null);
+        unavailability.updateStatus(CLINIC, notified.id(), Status.NOTIFIED);
+        DoctorUnavailability closed = unavailability.insert(CLINIC, DOCTOR, DATE, null, null,
+                Kind.LEAVE, null, null);
+        unavailability.updateStatus(CLINIC, closed.id(), Status.CLOSED);
+
+        Confirmation repeat = service.confirm(CLINIC, notified.id());
+
+        assertThat(repeat.alreadyConfirmed()).isTrue();
+        assertThat(repeat.unavailability().status()).isEqualTo(Status.NOTIFIED);
+        assertThat(repeat.affectedAppointmentIds()).containsExactly(appt);
+        assertThatThrownBy(() -> service.confirm(CLINIC, closed.id()))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> service.confirm(CLINIC, UUID.randomUUID()))
+                .isInstanceOf(UnavailabilityNotFoundException.class);
+        assertThatThrownBy(() -> service.confirm(OTHER_CLINIC, notified.id()))
+                .isInstanceOf(UnavailabilityNotFoundException.class);
+    }
+
+    @Test
+    void previewAfterConfirmationIsRejected() {
+        Preview preview = service.createPreview(CLINIC, DOCTOR, DATE, null, null,
+                Kind.BREAK, null, null);
+        service.confirm(CLINIC, preview.unavailability().id());
+
+        assertThatThrownBy(() -> service.applyPreview(CLINIC, preview.unavailability().id()))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     // ---------- schema / seed helpers (DDL mirrors migrations V2 + V5) ----------
 
     private void createSchema() {
@@ -349,7 +428,7 @@ class UnavailabilityServiceTests {
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     CONSTRAINT chk_unavailability_kind CHECK (kind IN ('BREAK', 'LEAVE')),
-                    CONSTRAINT chk_unavailability_status CHECK (status IN ('DRAFT', 'NOTIFIED', 'CLOSED')),
+                    CONSTRAINT chk_unavailability_status CHECK (status IN ('DRAFT', 'CONFIRMED', 'NOTIFIED', 'CLOSED')),
                     CONSTRAINT chk_unavailability_time_range CHECK (
                         (from_time IS NULL AND to_time IS NULL)
                         OR (from_time IS NOT NULL AND to_time IS NOT NULL AND from_time < to_time)))
