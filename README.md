@@ -96,6 +96,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 | Receptionist handoff notification (staff WhatsApp alert + escalation) | Implemented in code (issue #25); Meta template approval + staff-contact config pending (see `docs/WHATSAPP_TEMPLATES.md`) |
 | Staff takeover, reply and return-to-bot (handoff queue API) | Implemented in code (issue #26); staff-reply template approval pending for replies outside the 24-hour window |
 | Daily slot-window generator | Implemented (issue #32: schedule templates + holidays, hourly sweep + startup backfill) |
+| Clinic portal doctor schedule & slot API | Implemented (issue #35: doctor CRUD, weekly schedule with consultMins capacity derivation, impact preview, slot capacity/close overrides; see `docs/PORTAL_SCHEDULE.md`) |
 | Reminder scheduler | Planned |
 | Google Sheet → DB doctor sync | Planned |
 | Multi-tenant and onboarding | Post-pilot |

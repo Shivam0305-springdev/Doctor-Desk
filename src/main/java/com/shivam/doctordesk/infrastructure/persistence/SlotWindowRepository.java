@@ -38,7 +38,7 @@ public class SlotWindowRepository {
                                   String windowCode, LocalTime start, LocalTime end,
                                   int capacity, int bookedCount, boolean active,
                                   boolean available, String status, UUID scheduleTemplateId,
-                                  boolean hasLiveAppointment) {
+                                  boolean hasLiveAppointment, boolean manualOverride) {
 
         /** True when generation must leave this window exactly as it is. */
         public boolean isBooked() {
@@ -125,7 +125,7 @@ public class SlotWindowRepository {
         return jdbc.sql("""
                         SELECT id, clinic_id, doctor_id, slot_date, window_code, start_time, end_time,
                                capacity, booked_count, is_active, is_available, status,
-                               schedule_template_id,
+                               schedule_template_id, manual_override,
                                """ + LIVE_APPOINTMENT + """
                                AS has_live_appointment
                         FROM t_slot_windows
@@ -160,7 +160,8 @@ public class SlotWindowRepository {
                             schedule_template_id = :template,
                             is_active = TRUE, is_available = TRUE, status = 'AVAILABLE',
                             version = version + 1, updated_at = NOW()
-                        WHERE id = :id AND booked_count = 0 """ + "AND NOT " + LIVE_APPOINTMENT)
+                        WHERE id = :id AND booked_count = 0 AND manual_override = FALSE
+                        """ + "AND NOT " + LIVE_APPOINTMENT)
                 .param("start", start)
                 .param("end", end)
                 .param("capacity", capacity)
@@ -185,7 +186,7 @@ public class SlotWindowRepository {
                         UPDATE t_slot_windows
                         SET is_active = FALSE, is_available = FALSE, status = 'CANCELLED',
                             version = version + 1, updated_at = NOW()
-                        WHERE id = :id AND booked_count = 0
+                        WHERE id = :id AND booked_count = 0 AND manual_override = FALSE
                           AND is_active = TRUE AND is_available = TRUE AND status = 'AVAILABLE'
                           """ + "AND NOT " + LIVE_APPOINTMENT)
                 .param("id", windowId)
@@ -205,7 +206,7 @@ public class SlotWindowRepository {
                             version = version + 1, updated_at = NOW()
                         WHERE clinic_id = :c AND doctor_id = :d AND slot_date >= :from
                           AND schedule_template_id IS NOT NULL
-                          AND booked_count = 0
+                          AND booked_count = 0 AND manual_override = FALSE
                           AND is_active = TRUE AND is_available = TRUE AND status = 'AVAILABLE'
                           """ + "AND NOT " + LIVE_APPOINTMENT)
                 .param("c", clinicId)
@@ -256,6 +257,7 @@ public class SlotWindowRepository {
                 rs.getBoolean("is_available"),
                 rs.getString("status"),
                 rs.getObject("schedule_template_id", UUID.class),
-                rs.getBoolean("has_live_appointment"));
+                rs.getBoolean("has_live_appointment"),
+                rs.getBoolean("manual_override"));
     }
 }

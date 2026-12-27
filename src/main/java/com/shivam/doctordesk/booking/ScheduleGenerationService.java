@@ -181,27 +181,59 @@ public class ScheduleGenerationService {
 
     /** Generates/reconciles one clinic (admin manual run, holiday edits). */
     public GenerationSummary generateClinic(Clinic clinic) {
+        return generateClinic(clinic, properties.horizonDays());
+    }
+
+    /**
+     * Generates/reconciles one clinic through an explicit horizon
+     * (portal {@code POST /api/slots/generate}, issue #35). Idempotent,
+     * exactly like the scheduled sweep.
+     */
+    public GenerationSummary generateClinic(Clinic clinic, int horizonDays) {
         Objects.requireNonNull(clinic, "clinic");
+        requireHorizon(horizonDays);
         long started = System.nanoTime();
         Totals totals = new Totals();
         totals.clinics = 1;
-        addClinic(totals, clinic);
+        addClinic(totals, clinic, horizonDays);
         return totals.summary(started);
     }
 
     /** Generates/reconciles one doctor (template create/edit). */
     public GenerationSummary generateDoctor(Clinic clinic, UUID doctorId) {
+        return generateDoctor(clinic, doctorId, properties.horizonDays());
+    }
+
+    /** Generates/reconciles one doctor through an explicit horizon (issue #35). */
+    public GenerationSummary generateDoctor(Clinic clinic, UUID doctorId, int horizonDays) {
         Objects.requireNonNull(clinic, "clinic");
         Objects.requireNonNull(doctorId, "doctorId");
+        requireHorizon(horizonDays);
         long started = System.nanoTime();
         Totals totals = new Totals();
         totals.clinics = 1;
         totals.doctors = 1;
-        addDoctor(totals, clinic, doctorId, clinicToday(clinic));
+        addDoctor(totals, clinic, doctorId, clinicToday(clinic), horizonDays);
         return totals.summary(started);
     }
 
+    /** The configured generation horizon, for portal defaults/previews. */
+    public int horizonDays() {
+        return properties.horizonDays();
+    }
+
+    private static void requireHorizon(int horizonDays) {
+        if (horizonDays < 1 || horizonDays > 90) {
+            throw new IllegalArgumentException(
+                    "horizonDays must be between 1 and 90, was " + horizonDays);
+        }
+    }
+
     private void addClinic(Totals totals, Clinic clinic) {
+        addClinic(totals, clinic, properties.horizonDays());
+    }
+
+    private void addClinic(Totals totals, Clinic clinic, int horizonDays) {
         LocalDate today = clinicToday(clinic);
         // Every doctor who might need work: active doctors (generate),
         // doctors with active templates or generated windows who are no
@@ -215,7 +247,7 @@ public class ScheduleGenerationService {
         for (UUID doctorId : doctorIds) {
             totals.doctors++;
             try {
-                addDoctor(totals, clinic, doctorId, today);
+                addDoctor(totals, clinic, doctorId, today, horizonDays);
             } catch (RuntimeException e) {
                 totals.failures++;
                 LOG.error("Slot generation failed clinic={} doctor={}", clinic.id(), doctorId, e);
@@ -223,7 +255,8 @@ public class ScheduleGenerationService {
         }
     }
 
-    private void addDoctor(Totals totals, Clinic clinic, UUID doctorId, LocalDate today) {
+    private void addDoctor(Totals totals, Clinic clinic, UUID doctorId, LocalDate today,
+                           int horizonDays) {
         if (clinics.findDoctor(clinic.id(), doctorId).isEmpty()) {
             int cancelled = slotWindows.cancelGeneratedUnbookedFrom(clinic.id(), doctorId, today);
             totals.cancelled += cancelled;
@@ -235,7 +268,7 @@ public class ScheduleGenerationService {
         }
 
         List<ScheduleTemplate> templates = schedules.findActiveTemplates(clinic.id(), doctorId);
-        LocalDate horizonEnd = today.plusDays(properties.horizonDays());
+        LocalDate horizonEnd = today.plusDays(horizonDays);
         // Reconcile (but do not create) beyond the horizon too, so template
         // changes reach windows generated under a previously longer horizon.
         LocalDate reconcileEnd = slotWindows.maxGeneratedDate(clinic.id(), doctorId, today)

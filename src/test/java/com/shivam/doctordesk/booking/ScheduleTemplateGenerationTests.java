@@ -640,6 +640,7 @@ class ScheduleTemplateGenerationTests {
                     is_available BOOLEAN NOT NULL DEFAULT TRUE,
                     status VARCHAR(20) NOT NULL DEFAULT 'AVAILABLE',
                     schedule_template_id UUID,
+                    manual_override BOOLEAN NOT NULL DEFAULT FALSE,
                     version BIGINT NOT NULL DEFAULT 0,
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
