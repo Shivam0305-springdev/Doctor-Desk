@@ -23,6 +23,7 @@ import com.shivam.doctordesk.common.JsonSupport;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.AppointmentView;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.ReschedulableAppointment;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.Patient;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.SlotWindow;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
@@ -121,7 +122,7 @@ public class ConversationService {
             return List.of();
         }
 
-        UUID patientId = booking.upsertPatient(clinic.id(), in.fromPhone());
+        Patient patient = booking.resolvePatient(clinic.id(), in.fromPhone(), in.profileName());
 
         // 2. Lock the session row so a patient’s messages process serially
         ChatSession session = sessions.lockOrCreate(clinic.id(), in.fromPhone());
@@ -140,7 +141,7 @@ public class ConversationService {
         }
 
         // 4. Decide and persist
-        Step step = decide(clinic, patientId, state, ctx, in);
+        Step step = decide(clinic, patient, state, ctx, in);
         if (step.silent()) {
             sessions.touchInbound(session.id());
         } else {
@@ -151,7 +152,8 @@ public class ConversationService {
 
     // ------------------------------------------------------------------ routing
 
-    private Step decide(Clinic clinic, UUID patientId, State state, SessionContext ctx, InboundMessage in) {
+    private Step decide(Clinic clinic, Patient patient, State state, SessionContext ctx, InboundMessage in) {
+        UUID patientId = patient.id();
         String text = in.kind() == Kind.TEXT ? norm(in.text()) : "";
         String id = (in.kind() == Kind.REPLY && in.replyId() != null) ? in.replyId() : "";
 
@@ -159,7 +161,7 @@ public class ConversationService {
             return Step.of(state, ctx, Replies.emergency(clinic));
         }
         if (id.equals("menu") || MENU_WORDS.contains(text)) {
-            return toMenu(clinic);
+            return toMenu(clinic, patient);
         }
         // Before the handoff silence: cancelling or rescheduling from the
         // unavailability notice (or My appointments) is an explicit patient
@@ -190,6 +192,9 @@ public class ConversationService {
         if (state == State.AWAITING_DATE && in.kind() == Kind.TEXT) {
             return onTypedDate(clinic, patientId, ctx, text);
         }
+        if (state == State.AWAITING_NAME_INPUT && in.kind() == Kind.TEXT) {
+            return onNameInput(clinic, patient, ctx, in.text());
+        }
         // Input outside the template flow (unrecognised free text or unsupported media) goes to a human.
         // Template button taps continue below, so stale or invalid buttons still re-prompt.
         if (in.kind() != Kind.REPLY) {
@@ -199,9 +204,11 @@ public class ConversationService {
         return switch (state) {
             case AWAITING_DOCTOR -> onDoctor(clinic, patientId, ctx, id);
             case AWAITING_DATE -> onDate(clinic, patientId, ctx, id);
-            case AWAITING_WINDOW -> onWindow(clinic, patientId, ctx, id);
+            case AWAITING_WINDOW -> onWindow(clinic, patient, ctx, id);
+            case AWAITING_NAME_CONFIRM -> onNameConfirm(clinic, patient, ctx, id);
+            case AWAITING_NAME_INPUT -> Step.of(state, ctx, Replies.nameAsk());
             case AWAITING_CONFIRM -> onConfirm(clinic, patientId, ctx, id);
-            default -> toMenu(clinic);
+            default -> toMenu(clinic, patient);
         };
     }
 
@@ -272,7 +279,8 @@ public class ConversationService {
         return toWindows(clinic, patientId, ctx.withDate(date.toString()).withWindow(null));
     }
 
-    private Step onWindow(Clinic clinic, UUID patientId, SessionContext ctx, String id) {
+    private Step onWindow(Clinic clinic, Patient patient, SessionContext ctx, String id) {
+        UUID patientId = patient.id();
         Optional<UUID> winId = uuidAfter(id, "win_");
         if (winId.isPresent()) {
             Optional<SlotWindow> window = booking.findWindow(clinic.id(), winId.get());
@@ -281,7 +289,7 @@ public class ConversationService {
                     && window.get().doctorId().toString().equals(ctx.doctorId())
                     && window.get().date().toString().equals(ctx.date());
             if (matchesContext && window.get().seatsLeft() > 0) {
-                return toConfirm(clinic, ctx.withWindow(window.get().id().toString()), window.get());
+                return toNameOrConfirm(clinic, patient, ctx.withWindow(window.get().id().toString()), window.get());
             }
             if (matchesContext) { // The window became full during processing
                 return toWindows(clinic, patientId, ctx.withWindow(null)).withPrefix(
@@ -290,6 +298,39 @@ public class ConversationService {
             }
         }
         return reprompt(clinic, patientId, State.AWAITING_WINDOW, ctx, Replies.pickFromOptions());
+    }
+
+    private Step toNameOrConfirm(Clinic clinic, Patient patient, SessionContext ctx, SlotWindow window) {
+        if (patient.nameConfirmed()) return toConfirm(clinic, ctx, window);
+        if (patient.fullName() != null && !patient.fullName().isBlank()) {
+            return Step.of(State.AWAITING_NAME_CONFIRM, ctx, Replies.nameConfirm(patient.fullName()));
+        }
+        return Step.of(State.AWAITING_NAME_INPUT, ctx, Replies.nameAsk());
+    }
+
+    private Step onNameConfirm(Clinic clinic, Patient patient, SessionContext ctx, String id) {
+        if (id.equals("name_change")) return Step.of(State.AWAITING_NAME_INPUT, ctx, Replies.nameAsk());
+        if (id.equals("name_yes") && patient.fullName() != null) {
+            booking.confirmPatientName(clinic.id(), patient.id(), patient.fullName());
+            return confirmFromContext(clinic, patient.id(), ctx);
+        }
+        return Step.of(State.AWAITING_NAME_CONFIRM, ctx,
+                Replies.pickFromOptions(), Replies.nameConfirm(patient.fullName()));
+    }
+
+    private Step onNameInput(Clinic clinic, Patient patient, SessionContext ctx, String raw) {
+        String name = raw == null ? "" : raw.strip().replaceAll("\\s+", " ");
+        if (!name.matches("[\\p{L}][\\p{L} .'-]{1,99}")) {
+            return Step.of(State.AWAITING_NAME_INPUT, ctx, Replies.nameInvalid());
+        }
+        booking.confirmPatientName(clinic.id(), patient.id(), name);
+        return confirmFromContext(clinic, patient.id(), ctx);
+    }
+
+    private Step confirmFromContext(Clinic clinic, UUID patientId, SessionContext ctx) {
+        return parseUuid(ctx.windowId()).flatMap(w -> booking.findWindow(clinic.id(), w))
+                .map(w -> toConfirm(clinic, ctx, w))
+                .orElseGet(() -> toWindows(clinic, patientId, ctx.withWindow(null)));
     }
 
     private Step onConfirm(Clinic clinic, UUID patientId, SessionContext ctx, String id) {
@@ -350,8 +391,8 @@ public class ConversationService {
 
     // ------------------------------------------------------------------ step builders
 
-    private Step toMenu(Clinic clinic) {
-        return Step.of(State.IDLE, SessionContext.empty(), Replies.menu(clinic));
+    private Step toMenu(Clinic clinic, Patient patient) {
+        return Step.of(State.IDLE, SessionContext.empty(), Replies.menu(clinic, patient.fullName()));
     }
 
     /** Single hand-off point for input the state machine cannot handle; the planned LLM fallback plugs in here. */
@@ -425,11 +466,13 @@ public class ConversationService {
                     : startBooking(clinic, patientId);
             case AWAITING_DATE -> toDateFromContext(clinic, patientId, ctx);
             case AWAITING_WINDOW -> toWindows(clinic, patientId, ctx);
+            case AWAITING_NAME_CONFIRM -> Step.of(state, ctx, Replies.nameAsk());
+            case AWAITING_NAME_INPUT -> Step.of(state, ctx, Replies.nameAsk());
             case AWAITING_CONFIRM -> parseUuid(ctx.windowId())
                     .flatMap(w -> booking.findWindow(clinic.id(), w))
                     .map(w -> toConfirm(clinic, ctx, w))
                     .orElseGet(() -> toWindows(clinic, patientId, ctx.withWindow(null)));
-            default -> toMenu(clinic);
+            default -> Step.of(State.IDLE, SessionContext.empty(), Replies.menu(clinic));
         };
     }
 

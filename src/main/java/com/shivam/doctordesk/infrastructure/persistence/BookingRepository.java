@@ -93,7 +93,39 @@ public class BookingRepository {
         this.jdbc = jdbc;
     }
 
+    public record Patient(UUID id, String fullName, String nameSource) {
+        public boolean nameConfirmed() {
+            return "PATIENT_CONFIRMED".equals(nameSource) || "STAFF_ENTERED".equals(nameSource);
+        }
+    }
+
     // ---------- patients ----------
+
+    /** Resolve patient, capturing WhatsApp profile name only when no name is stored (never overwrites). */
+    public Patient resolvePatient(UUID clinicId, String phoneE164, String profileName) {
+        String name = profileName == null || profileName.isBlank() ? null : profileName.strip();
+        return jdbc.sql("""
+                        INSERT INTO t_patient_master (clinic_id, phone_e164, full_name, name_source)
+                        VALUES (:c, :p, :n, CASE WHEN :n IS NULL THEN NULL ELSE 'WHATSAPP_PROFILE' END)
+                        ON CONFLICT (clinic_id, phone_e164) DO UPDATE SET
+                          full_name = COALESCE(t_patient_master.full_name, EXCLUDED.full_name),
+                          name_source = CASE WHEN t_patient_master.full_name IS NULL AND EXCLUDED.full_name IS NOT NULL
+                                             THEN 'WHATSAPP_PROFILE' ELSE t_patient_master.name_source END,
+                          updated_at = NOW()
+                        RETURNING id, full_name, name_source
+                        """)
+                .param("c", clinicId).param("p", phoneE164).param("n", name)
+                .query((rs, i) -> new Patient(rs.getObject("id", UUID.class),
+                        rs.getString("full_name"), rs.getString("name_source")))
+                .single();
+    }
+
+    public void confirmPatientName(UUID clinicId, UUID patientId, String fullName) {
+        jdbc.sql("""
+                        UPDATE t_patient_master SET full_name = :n, name_source = 'PATIENT_CONFIRMED', updated_at = NOW()
+                        WHERE id = :id AND clinic_id = :c
+                        """).param("n", fullName.strip()).param("id", patientId).param("c", clinicId).update();
+    }
 
     public UUID upsertPatient(UUID clinicId, String phoneE164) {
         return jdbc.sql("""

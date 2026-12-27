@@ -21,6 +21,7 @@ import com.shivam.doctordesk.booking.BookingService;
 import com.shivam.doctordesk.common.JsonSupport;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.AppointmentView;
+import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.Patient;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.ReschedulableAppointment;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.SlotWindow;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
@@ -79,7 +80,7 @@ class ConversationServiceUnitTests {
         service = new ConversationService(clinics, booking, sessions, messageLog, bookingService, handoff, json);
 
         when(messageLog.insertInbound(eq(CLINIC.id()), any())).thenReturn(true);
-        when(booking.upsertPatient(CLINIC.id(), PHONE)).thenReturn(PATIENT_ID);
+        when(booking.resolvePatient(eq(CLINIC.id()), eq(PHONE), any())).thenReturn(new Patient(PATIENT_ID, "Test Patient", "PATIENT_CONFIRMED"));
         when(clinics.findDoctor(CLINIC.id(), DR_A.id())).thenReturn(Optional.of(DR_A));
         when(clinics.findDoctor(CLINIC.id(), DR_B.id())).thenReturn(Optional.of(DR_B));
         givenSession(State.IDLE, SessionContext.empty(), Duration.ZERO);
@@ -148,7 +149,7 @@ class ConversationServiceUnitTests {
 
         assertThat(service.handle(CLINIC, text("hi"))).isEmpty();
         verifyNoInteractions(sessions);
-        verify(booking, never()).upsertPatient(any(), any());
+        verify(booking, never()).resolvePatient(any(), any(), any());
     }
 
     @Test
@@ -549,6 +550,57 @@ class ConversationServiceUnitTests {
             assertThat(out).hasSize(2);
             assertThat(optionIds(out.get(1))).containsExactly("win_" + open.id());
             assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+        }
+
+
+        @Test
+        void profileNameIsConfirmedBeforeFirstBookingConfirm() {
+            when(booking.resolvePatient(eq(CLINIC.id()), eq(PHONE), any()))
+                    .thenReturn(new Patient(PATIENT_ID, "Rahul Sharma", "WHATSAPP_PROFILE"));
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id()).withDate(tomorrow().toString());
+            givenSession(State.AWAITING_WINDOW, ctx, Duration.ZERO);
+            SlotWindow w = window(DR_A, tomorrow(), 5, 0);
+            when(booking.findWindow(CLINIC.id(), w.id())).thenReturn(Optional.of(w));
+            List<OutMsg> out = service.handle(CLINIC, reply("win_" + w.id()));
+            assertThat(body(out.get(0))).contains("Rahul Sharma");
+            assertThat(optionIds(out.get(0))).containsExactly("name_yes", "name_change", "menu");
+            assertThat(savedState()).isEqualTo(State.AWAITING_NAME_CONFIRM);
+        }
+
+        @Test
+        void confirmingProfileNameStoresPatientConfirmedAndContinues() {
+            when(booking.resolvePatient(eq(CLINIC.id()), eq(PHONE), any()))
+                    .thenReturn(new Patient(PATIENT_ID, "Rahul Sharma", "WHATSAPP_PROFILE"));
+            SlotWindow w = window(DR_A, tomorrow(), 5, 0);
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id())
+                    .withDate(tomorrow().toString()).withWindow(w.id().toString());
+            givenSession(State.AWAITING_NAME_CONFIRM, ctx, Duration.ZERO);
+            when(booking.findWindow(CLINIC.id(), w.id())).thenReturn(Optional.of(w));
+            List<OutMsg> out = service.handle(CLINIC, reply("name_yes"));
+            verify(booking).confirmPatientName(CLINIC.id(), PATIENT_ID, "Rahul Sharma");
+            assertThat(optionIds(out.get(0))).containsExactly("confirm_yes", "confirm_change", "menu");
+            assertThat(savedState()).isEqualTo(State.AWAITING_CONFIRM);
+        }
+
+        @Test
+        void typedNameIsValidatedAndStored() {
+            SlotWindow w = window(DR_A, tomorrow(), 5, 0);
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id())
+                    .withDate(tomorrow().toString()).withWindow(w.id().toString());
+            givenSession(State.AWAITING_NAME_INPUT, ctx, Duration.ZERO);
+            when(booking.findWindow(CLINIC.id(), w.id())).thenReturn(Optional.of(w));
+            List<OutMsg> out = service.handle(CLINIC, text("Priya Nair"));
+            verify(booking).confirmPatientName(CLINIC.id(), PATIENT_ID, "Priya Nair");
+            assertThat(savedState()).isEqualTo(State.AWAITING_CONFIRM);
+        }
+
+        @Test
+        void invalidTypedNameReprompts() {
+            givenSession(State.AWAITING_NAME_INPUT, SessionContext.empty(), Duration.ZERO);
+            List<OutMsg> out = service.handle(CLINIC, text("123"));
+            assertThat(body(out.get(0))).contains("valid full name");
+            assertThat(savedState()).isEqualTo(State.AWAITING_NAME_INPUT);
+            verify(booking, never()).confirmPatientName(any(), any(), any());
         }
 
         private SlotWindow givenAwaitingConfirm() {

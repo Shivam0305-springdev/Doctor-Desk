@@ -29,12 +29,29 @@ final class Replies {
     private Replies() {
     }
 
-    static OutMsg menu(Clinic c) {
+    static OutMsg menu(Clinic c) { return menu(c, null); }
+
+    static OutMsg menu(Clinic c, String patientName) {
+        String first = patientName == null || patientName.isBlank() ? null : patientName.strip().split("\\s+")[0];
         return MessageFactory.buttons(
-                "Hello! 🙏 " + c.name() + " welcomes you.\nHow can I help?",
+                "Hello" + (first == null ? "" : " " + first) + "! 🙏 " + c.name() + " welcomes you.\nHow can I help?",
                 List.of(new Btn("book", "Book appointment"),
                         new Btn("myappts", "My appointments"),
                         new Btn("reception", "Talk to reception")));
+    }
+
+    static OutMsg nameConfirm(String name) {
+        return MessageFactory.buttons("Should I book this under " + name + "?",
+                List.of(new Btn("name_yes", "Yes"), new Btn("name_change", "Change name"),
+                        new Btn("menu", "Main menu")));
+    }
+
+    static OutMsg nameAsk() {
+        return MessageFactory.text("What name should I book this appointment under? Please type the patient's full name.");
+    }
+
+    static OutMsg nameInvalid() {
+        return MessageFactory.text("Please type a valid full name (letters only, 2-100 characters).");
     }
 
     static OutMsg doctorList(List<Doctor> doctors) {

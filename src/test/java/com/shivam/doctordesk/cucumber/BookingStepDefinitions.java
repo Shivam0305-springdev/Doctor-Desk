@@ -150,6 +150,11 @@ public class BookingStepDefinitions {
         }
 
         @Override
+        public Patient resolvePatient(UUID clinicId, String phoneE164, String profileName) {
+            return new Patient(upsertPatient(clinicId, phoneE164), "Test Patient", "PATIENT_CONFIRMED");
+        }
+
+        @Override
         public UUID upsertPatient(UUID clinicId, String phoneE164) {
             return patientsByPhone.computeIfAbsent(phoneE164, p -> UUID.randomUUID());
         }

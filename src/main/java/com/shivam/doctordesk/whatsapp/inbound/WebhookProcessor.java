@@ -88,13 +88,13 @@ public class WebhookProcessor {
         }
         if (value.messages() != null) {
             for (WebhookPayload.Message m : value.messages()) {
-                handleMessage(clinic.get(), m);
+                handleMessage(clinic.get(), m, profileName(value, m));
             }
         }
     }
 
-    private void handleMessage(Clinic clinic, WebhookPayload.Message raw) {
-        InboundMessage in = InboundMessage.from(raw);
+    private void handleMessage(Clinic clinic, WebhookPayload.Message raw, String profileName) {
+        InboundMessage in = InboundMessage.from(raw, profileName);
         if (in == null) {
             LOG.warn("Inbound skipped: no sender phone/id (username-only user?)");
             return;
@@ -116,6 +116,13 @@ public class WebhookProcessor {
                 LOG.error("Send failed wamid={} idx={} to={}", in.wamid(), i, Phone.mask(in.fromPhone()), e);
             }
         }
+    }
+
+    private static String profileName(WebhookPayload.Value value, WebhookPayload.Message raw) {
+        if (value.contacts() == null || raw == null) return null;
+        return value.contacts().stream().filter(c -> c != null && c.profile() != null)
+                .filter(c -> c.waId() == null || Phone.e164(c.waId()).equals(Phone.e164(raw.from())))
+                .map(c -> c.profile().name()).findFirst().orElse(null);
     }
 
     private void sendFallback(Clinic clinic, InboundMessage in) {
