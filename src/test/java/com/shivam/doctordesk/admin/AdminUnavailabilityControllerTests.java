@@ -66,6 +66,7 @@ class AdminUnavailabilityControllerTests {
     private ClinicRepository clinics;
     private DoctorUnavailabilityRepository records;
     private NotificationOutboxRepository outbox;
+    private com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository audit;
     private MockMvc mvc;
 
     @BeforeEach
@@ -74,12 +75,13 @@ class AdminUnavailabilityControllerTests {
         clinics = mock(ClinicRepository.class);
         records = mock(DoctorUnavailabilityRepository.class);
         outbox = mock(NotificationOutboxRepository.class);
+        audit = mock(com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.class);
         when(clinics.findActiveById(CLINIC_ID)).thenReturn(Optional.of(
                 new Clinic(CLINIC_ID, "Clinic", "pn-1", "+919800000000", ZoneId.of("Asia/Kolkata"), 15)));
         LocalValidatorFactoryBean validator = new LocalValidatorFactoryBean();
         validator.afterPropertiesSet();
         mvc = MockMvcBuilders
-                .standaloneSetup(new AdminUnavailabilityController(service, clinics, records, outbox))
+                .standaloneSetup(new AdminUnavailabilityController(service, clinics, records, outbox, audit))
                 .setControllerAdvice(new AdminApiExceptionHandler())
                 .setValidator(validator)
                 .addInterceptors(new AdminApiKeyInterceptor(
@@ -204,7 +206,7 @@ class AdminUnavailabilityControllerTests {
 
     @Test
     void previewEndpointRepreviewsDraft() throws Exception {
-        when(service.applyPreview(CLINIC_ID, UNAVAILABILITY_ID)).thenReturn(preview());
+        when(service.applyPreview(CLINIC_ID, UNAVAILABILITY_ID, "admin-api")).thenReturn(preview());
 
         mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/preview")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
@@ -215,7 +217,7 @@ class AdminUnavailabilityControllerTests {
 
     @Test
     void previewOfConfirmedRecordIs409AndUnknownIdIs404() throws Exception {
-        when(service.applyPreview(CLINIC_ID, UNAVAILABILITY_ID))
+        when(service.applyPreview(CLINIC_ID, UNAVAILABILITY_ID, "admin-api"))
                 .thenThrow(new IllegalStateException("only a DRAFT unavailability can be previewed"));
         mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/preview")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
@@ -223,7 +225,7 @@ class AdminUnavailabilityControllerTests {
                 .andExpect(jsonPath("$.status").value(409));
 
         UUID unknown = UUID.randomUUID();
-        when(service.applyPreview(CLINIC_ID, unknown))
+        when(service.applyPreview(CLINIC_ID, unknown, "admin-api"))
                 .thenThrow(new UnavailabilityNotFoundException("not found in clinic"));
         mvc.perform(post(BASE + "/" + unknown + "/preview")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
@@ -232,7 +234,7 @@ class AdminUnavailabilityControllerTests {
 
     @Test
     void confirmReturnsClearResultAndRepeatIsIdempotent() throws Exception {
-        when(service.confirm(CLINIC_ID, UNAVAILABILITY_ID))
+        when(service.confirm(CLINIC_ID, UNAVAILABILITY_ID, "admin-api"))
                 .thenReturn(new Confirmation(record(Status.NOTIFIED), List.of(APPOINTMENT_ID), false, 1, 1))
                 .thenReturn(new Confirmation(record(Status.NOTIFIED), List.of(APPOINTMENT_ID), true, 1, 0));
 
@@ -256,13 +258,13 @@ class AdminUnavailabilityControllerTests {
     @Test
     void confirmUnknownIdIs404AndClosedIs409() throws Exception {
         UUID unknown = UUID.randomUUID();
-        when(service.confirm(CLINIC_ID, unknown))
+        when(service.confirm(CLINIC_ID, unknown, "admin-api"))
                 .thenThrow(new UnavailabilityNotFoundException("not found in clinic"));
         mvc.perform(post(BASE + "/" + unknown + "/confirm")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
                 .andExpect(status().isNotFound());
 
-        when(service.confirm(CLINIC_ID, UNAVAILABILITY_ID))
+        when(service.confirm(CLINIC_ID, UNAVAILABILITY_ID, "admin-api"))
                 .thenThrow(new IllegalStateException("is CLOSED and cannot be confirmed"));
         mvc.perform(post(BASE + "/" + UNAVAILABILITY_ID + "/confirm")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
@@ -302,6 +304,41 @@ class AdminUnavailabilityControllerTests {
         mvc.perform(get(BASE + "/" + unknown + "/notifications")
                         .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
                 .andExpect(status().isNotFound());
+    }
+
+
+    @Test
+    void auditTrailShowsWhoConfirmedAndTotalsWithoutInternalReason() throws Exception {
+        var summary = new com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.AuditSummary(
+                "receptionist-1", Instant.parse("2026-12-26T10:00:00Z"),
+                "manager-1", Instant.parse("2026-12-26T10:05:00Z"),
+                2, 1, 1, 0, 1, 1, 0, 1);
+        var event = new com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.AuditEvent(
+                UUID.randomUUID(), CLINIC_ID, UNAVAILABILITY_ID,
+                com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.EventType.CONFIRMED,
+                "manager-1", null, 2, Instant.parse("2026-12-26T10:05:00Z"));
+        when(audit.summary(CLINIC_ID, UNAVAILABILITY_ID)).thenReturn(Optional.of(summary));
+        when(audit.findByUnavailability(CLINIC_ID, UNAVAILABILITY_ID)).thenReturn(List.of(event));
+
+        mvc.perform(get(BASE + "/" + UNAVAILABILITY_ID + "/audit")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.createdBy").value("receptionist-1"))
+                .andExpect(jsonPath("$.confirmedBy").value("manager-1"))
+                .andExpect(jsonPath("$.noticesQueued").value(2))
+                .andExpect(jsonPath("$.noticesFailed").value(1))
+                .andExpect(jsonPath("$.patientsRescheduled").value(1))
+                .andExpect(jsonPath("$.patientsAwaitingResponse").value(1))
+                .andExpect(jsonPath("$.events[0].eventType").value("CONFIRMED"))
+                .andExpect(jsonPath("$.reasonInternal").doesNotExist());
+
+        UUID unknown = UUID.randomUUID();
+        when(audit.summary(CLINIC_ID, unknown)).thenReturn(Optional.empty());
+        mvc.perform(get(BASE + "/" + unknown + "/audit")
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(BASE + "/" + UNAVAILABILITY_ID + "/audit"))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test

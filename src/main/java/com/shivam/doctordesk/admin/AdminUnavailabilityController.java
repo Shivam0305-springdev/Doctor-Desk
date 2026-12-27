@@ -27,6 +27,9 @@ import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepo
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.DoctorUnavailability;
 import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository;
 import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository.Entry;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.AuditEvent;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.AuditSummary;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Status;
 
@@ -80,14 +83,17 @@ public class AdminUnavailabilityController {
     private final ClinicRepository clinics;
     private final DoctorUnavailabilityRepository unavailabilityRecords;
     private final NotificationOutboxRepository outbox;
+    private final UnavailabilityAuditRepository audit;
 
     public AdminUnavailabilityController(UnavailabilityService unavailability, ClinicRepository clinics,
                                          DoctorUnavailabilityRepository unavailabilityRecords,
-                                         NotificationOutboxRepository outbox) {
+                                         NotificationOutboxRepository outbox,
+                                         UnavailabilityAuditRepository audit) {
         this.unavailability = unavailability;
         this.clinics = clinics;
         this.unavailabilityRecords = unavailabilityRecords;
         this.outbox = outbox;
+        this.audit = audit;
     }
 
     /**
@@ -198,16 +204,64 @@ public class AdminUnavailabilityController {
 
     @PostMapping("/{unavailabilityId}/preview")
     public UnavailabilityPreviewResponse preview(@PathVariable UUID clinicId,
-                                                 @PathVariable UUID unavailabilityId) {
+                                                 @PathVariable UUID unavailabilityId,
+                                                 @RequestHeader(value = ACTOR_HEADER, required = false) String actor) {
         requireActiveClinic(clinicId);
-        return UnavailabilityPreviewResponse.from(unavailability.applyPreview(clinicId, unavailabilityId));
+        return UnavailabilityPreviewResponse.from(
+                unavailability.applyPreview(clinicId, unavailabilityId, actorOrDefault(actor)));
     }
 
     @PostMapping("/{unavailabilityId}/confirm")
     public UnavailabilityConfirmationResponse confirm(@PathVariable UUID clinicId,
-                                                      @PathVariable UUID unavailabilityId) {
+                                                      @PathVariable UUID unavailabilityId,
+                                                      @RequestHeader(value = ACTOR_HEADER, required = false) String actor) {
         requireActiveClinic(clinicId);
-        return UnavailabilityConfirmationResponse.from(unavailability.confirm(clinicId, unavailabilityId));
+        return UnavailabilityConfirmationResponse.from(
+                unavailability.confirm(clinicId, unavailabilityId, actorOrDefault(actor)));
+    }
+
+    /** One audit-trail event (issue #24): ids, actor and counts only. */
+    public record AuditEventResponse(UUID id, UnavailabilityAuditRepository.EventType eventType,
+                                     String actor, UUID appointmentId, Integer affectedCount,
+                                     Instant createdAt) {
+        static AuditEventResponse from(AuditEvent event) {
+            return new AuditEventResponse(event.id(), event.eventType(), event.actor(),
+                    event.appointmentId(), event.affectedCount(), event.createdAt());
+        }
+    }
+
+    /**
+     * Audit view for one unavailability: who created/confirmed it and when,
+     * notification totals (from the outbox) and patient-response totals,
+     * plus the full event trail oldest first. No internal reason, patient
+     * name or phone is exposed here.
+     */
+    public record AuditResponse(UUID unavailabilityId, String createdBy, Instant createdAt,
+                                String confirmedBy, Instant confirmedAt,
+                                long noticesQueued, long noticesSent, long noticesFailed,
+                                long noticesSkipped, long remindersQueued,
+                                long patientsRescheduled, long patientsCancelled,
+                                long patientsAwaitingResponse,
+                                List<AuditEventResponse> events) {
+        static AuditResponse from(UUID id, AuditSummary summary, List<AuditEvent> events) {
+            return new AuditResponse(id, summary.createdBy(), summary.createdAt(),
+                    summary.confirmedBy(), summary.confirmedAt(),
+                    summary.noticesQueued(), summary.noticesSent(), summary.noticesFailed(),
+                    summary.noticesSkipped(), summary.remindersQueued(),
+                    summary.patientsRescheduled(), summary.patientsCancelled(),
+                    summary.patientsAwaitingResponse(),
+                    events.stream().map(AuditEventResponse::from).toList());
+        }
+    }
+
+    @GetMapping("/{unavailabilityId}/audit")
+    public AuditResponse audit(@PathVariable UUID clinicId, @PathVariable UUID unavailabilityId) {
+        requireActiveClinic(clinicId);
+        AuditSummary summary = audit.summary(clinicId, unavailabilityId)
+                .orElseThrow(() -> new UnavailabilityNotFoundException(
+                        "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
+        return AuditResponse.from(unavailabilityId, summary,
+                audit.findByUnavailability(clinicId, unavailabilityId));
     }
 
     /**

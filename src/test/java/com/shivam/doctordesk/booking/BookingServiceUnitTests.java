@@ -38,7 +38,7 @@ class BookingServiceUnitTests {
     @BeforeEach
     void setUp() {
         repo = mock(BookingRepository.class);
-        service = new BookingService(repo);
+        service = new BookingService(repo, mock(com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.class));
     }
 
     private static SlotWindow window(UUID doctorId) {

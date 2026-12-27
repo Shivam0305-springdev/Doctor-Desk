@@ -559,7 +559,7 @@ public class ConversationService {
 
     private Step cancelAppointment(Clinic clinic, UUID patientId, String id) {
         Optional<UUID> apptId = uuidAfter(id, "cancelyes_");
-        boolean cancelled = apptId.isPresent() && booking.cancel(clinic.id(), patientId, apptId.get());
+        boolean cancelled = apptId.isPresent() && bookingService.cancel(clinic.id(), patientId, apptId.get());
         return Step.of(State.IDLE, SessionContext.empty(),
                 cancelled ? Replies.cancelled() : Replies.appointmentGone(), Replies.menu(clinic));
     }
