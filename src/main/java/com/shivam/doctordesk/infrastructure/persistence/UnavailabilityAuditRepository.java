@@ -26,7 +26,9 @@ public class UnavailabilityAuditRepository {
 
     public enum EventType {
         CREATED, PREVIEWED, CONFIRMED, NOTIFICATIONS_ENQUEUED,
-        PATIENT_RESCHEDULED, PATIENT_CANCELLED
+        PATIENT_RESCHEDULED, PATIENT_CANCELLED,
+        /** Staff revoked a future unavailability from the portal (issue #36, V17). */
+        REVOKED
     }
 
     public record AuditEvent(UUID id, UUID clinicId, UUID unavailabilityId, EventType eventType,

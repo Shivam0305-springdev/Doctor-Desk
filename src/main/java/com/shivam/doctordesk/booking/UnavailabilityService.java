@@ -125,6 +125,52 @@ public class UnavailabilityService {
         }
     }
 
+    /**
+     * Read-only impact of a proposed (or existing) range, for the portal
+     * preview reception sees before confirming (issue #36): the windows
+     * the range overlaps and the booked / awaiting-decision appointments
+     * in them. Computing it persists nothing, blocks nothing and marks
+     * nothing — unlike {@link #createPreview}, which applies the impact
+     * to a persisted draft.
+     */
+    public record Impact(List<DoctorUnavailabilityRepository.WindowImpact> windows,
+                         List<DoctorUnavailabilityRepository.AppointmentImpact> appointments) {
+
+        public Impact {
+            windows = List.copyOf(Objects.requireNonNull(windows, "windows"));
+            appointments = List.copyOf(Objects.requireNonNull(appointments, "appointments"));
+        }
+
+        public int affectedWindowCount() {
+            return windows.size();
+        }
+
+        /** Booked patients in the range (the count staff confirm against). */
+        public int affectedAppointmentCount() {
+            return appointments.size();
+        }
+    }
+
+    /**
+     * Result of revoking a future unavailability (issue #36).
+     *
+     * @param unavailability          the record after revocation ({@code CLOSED})
+     * @param alreadyRevoked          true when this call repeated an earlier revoke
+     * @param restoredWindowCount     still-future blocked windows reopened
+     * @param restoredAppointmentCount draft-marked appointments put back to
+     *                                booked (always 0 once patients were notified:
+     *                                their reschedule/cancel decision stands)
+     * @param patientsNotified        true when patients had already been
+     *                                notified and still owe a decision
+     */
+    public record Revocation(DoctorUnavailability unavailability, boolean alreadyRevoked,
+                             int restoredWindowCount, int restoredAppointmentCount,
+                             boolean patientsNotified) {
+        public Revocation {
+            Objects.requireNonNull(unavailability, "unavailability");
+        }
+    }
+
     private final DoctorUnavailabilityRepository unavailability;
     private final ClinicRepository clinics;
     private final UnavailabilityNotificationService notifications;
@@ -280,6 +326,102 @@ public class UnavailabilityService {
                         enqueued.totalQueued(), enqueued.newlyEnqueued());
             }
         };
+    }
+
+    /**
+     * Dry-run impact preview for a proposed range (issue #36): exactly
+     * which windows and booked patients confirming would touch, with no
+     * persistence and no state change, so reception can decide before
+     * anything is blocked or anyone is marked. A null
+     * {@code fromTime}/{@code toTime} pair means the full day.
+     *
+     * @throws DoctorNotInClinicException if the doctor is not an active
+     *                                    doctor of the clinic
+     * @throws IllegalArgumentException   if the time range is invalid
+     */
+    public Impact previewImpact(UUID clinicId, UUID doctorId, LocalDate unavailableDate,
+                                LocalTime fromTime, LocalTime toTime) {
+        Objects.requireNonNull(clinicId, "clinicId");
+        Objects.requireNonNull(doctorId, "doctorId");
+        Objects.requireNonNull(unavailableDate, "unavailableDate");
+        // Reuse the record's range rule (full day = both null).
+        new DoctorUnavailability(null, clinicId, doctorId, unavailableDate, fromTime, toTime,
+                Kind.BREAK, null, Status.DRAFT, null, null, null);
+        if (clinics.findDoctor(clinicId, doctorId).isEmpty()) {
+            throw new DoctorNotInClinicException(
+                    "doctor " + doctorId + " is not an active doctor of clinic " + clinicId);
+        }
+        return impactOf(clinicId, doctorId, unavailableDate, fromTime, toTime);
+    }
+
+    /** Read-only impact of an existing record's range; mutates nothing. */
+    public Impact impactOf(DoctorUnavailability record) {
+        Objects.requireNonNull(record, "record");
+        return impactOf(record.clinicId(), record.doctorId(), record.unavailableDate(),
+                record.fromTime(), record.toTime());
+    }
+
+    private Impact impactOf(UUID clinicId, UUID doctorId, LocalDate date,
+                            LocalTime fromTime, LocalTime toTime) {
+        return new Impact(
+                unavailability.findWindowImpacts(clinicId, doctorId, date, fromTime, toTime),
+                unavailability.findAppointmentImpacts(clinicId, doctorId, date, fromTime, toTime));
+    }
+
+    /**
+     * Revokes a future unavailability (issue #36): the record closes, its
+     * still-future blocked windows reopen (windows another open record
+     * still covers stay blocked, past windows are never rewritten), and
+     * the revocation is audited with the actor — all in one transaction,
+     * so the generator (which skips open records, issue #22) offers the
+     * range again from the next sweep.
+     *
+     * <p>Appointments depend on whether patients were told. A draft was
+     * never notified, so its preview marking is undone for still-future
+     * windows. Once notified, appointments stay
+     * {@code RESCHEDULE_REQUIRED}: those patients hold reschedule/cancel
+     * options and are never silently un-marked or cancelled; reception
+     * follows up via the non-responder list.
+     *
+     * <p>Idempotent: revoking an already {@code CLOSED} record changes
+     * nothing. {@code today}/{@code now} are clinic-local, supplied by
+     * the caller who knows the clinic timezone.
+     *
+     * @throws UnavailabilityNotFoundException if no such record exists in the clinic
+     * @throws IllegalStateException           if the range is already over
+     *                                         (a past date, or a partial range
+     *                                         that ended earlier today)
+     */
+    @Transactional
+    public Revocation revoke(UUID clinicId, UUID unavailabilityId, String actor,
+                             LocalDate today, LocalTime now) {
+        Objects.requireNonNull(clinicId, "clinicId");
+        Objects.requireNonNull(unavailabilityId, "unavailabilityId");
+        Objects.requireNonNull(today, "today");
+        Objects.requireNonNull(now, "now");
+        DoctorUnavailability record = unavailability.findByIdForUpdate(clinicId, unavailabilityId)
+                .orElseThrow(() -> new UnavailabilityNotFoundException(
+                        "unavailability " + unavailabilityId + " not found in clinic " + clinicId));
+        if (record.status() == Status.CLOSED) {
+            return new Revocation(record, true, 0, 0, false);
+        }
+        if (record.unavailableDate().isBefore(today)
+                || (record.unavailableDate().equals(today)
+                    && !record.isFullDay() && !record.toTime().isAfter(now))) {
+            throw new IllegalStateException(
+                    "unavailability " + unavailabilityId + " on " + record.unavailableDate()
+                            + " is already over and cannot be revoked");
+        }
+        boolean notified = record.status() == Status.NOTIFIED
+                || record.status() == Status.CONFIRMED;
+        DoctorUnavailability closed = transition(clinicId, unavailabilityId,
+                record.status(), Status.CLOSED);
+        int restoredWindows = unavailability.restoreFutureWindows(record, today, now);
+        int restoredAppointments = notified ? 0
+                : unavailability.restoreAppointmentsForRevokedDraft(record, today, now);
+        audit.record(clinicId, unavailabilityId, EventType.REVOKED, actor, null,
+                restoredWindows);
+        return new Revocation(closed, false, restoredWindows, restoredAppointments, notified);
     }
 
     /** Conditional status transition + re-read; fails loudly if the row moved under us. */

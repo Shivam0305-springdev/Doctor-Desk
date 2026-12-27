@@ -420,6 +420,136 @@ class UnavailabilityServiceTests {
                 .isInstanceOf(IllegalStateException.class);
     }
 
+    // ---------- portal impact preview + revoke (issue #36) ----------
+
+    @Test
+    void previewImpactIsDryRunPartialOverlapAndZeroBookings() {
+        UUID early = window(DOCTOR, DATE, "W0910", 9, 10);
+        UUID mid = window(DOCTOR, DATE, "W1011", 10, 11);
+        UUID late = window(DOCTOR, DATE, "W1112", 11, 12);
+        UUID earlyAppt = appointment(early, AppointmentStatus.BOOKED_EXPECTED, 1);
+        UUID midAppt = appointment(mid, AppointmentStatus.CONFIRMED, 1);
+        appointment(late, AppointmentStatus.CANCELLED, 1);
+
+        var impact = service.previewImpact(CLINIC, DOCTOR, DATE,
+                LocalTime.of(10, 30), LocalTime.of(12, 0));
+
+        assertThat(impact.affectedWindowCount()).isEqualTo(2);
+        assertThat(impact.windows()).extracting(w -> w.id()).containsExactly(mid, late);
+        // Cancelled appointments are not impact; the booked one is listed.
+        assertThat(impact.affectedAppointmentCount()).isEqualTo(1);
+        assertThat(impact.appointments()).extracting(a -> a.appointmentId())
+                .containsExactly(midAppt);
+        // Dry run: nothing persisted, blocked or marked.
+        assertThat(unavailability.listForDoctor(CLINIC, DOCTOR, null, null, null)).isEmpty();
+        assertWindowState(mid, true, true, SlotWindowStatus.AVAILABLE);
+        assertThat(statusOf(midAppt)).isEqualTo(AppointmentStatus.CONFIRMED);
+        assertThat(statusOf(earlyAppt)).isEqualTo(AppointmentStatus.BOOKED_EXPECTED);
+
+        var zero = service.previewImpact(CLINIC, DOCTOR, DATE.plusDays(3), null, null);
+        assertThat(zero.affectedWindowCount()).isZero();
+        assertThat(zero.affectedAppointmentCount()).isZero();
+        assertThatThrownBy(() -> service.previewImpact(CLINIC, UUID.randomUUID(), DATE, null, null))
+                .isInstanceOf(DoctorNotInClinicException.class);
+        assertThatThrownBy(() -> service.previewImpact(CLINIC, DOCTOR, DATE,
+                LocalTime.of(11, 0), null))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void revokeDraftRestoresFutureWindowsOnlyAndKeepsOtherOpenCover() {
+        UUID pastWindow = window(DOCTOR, DATE, "W0910", 9, 10);
+        UUID futureWindow = window(DOCTOR, DATE, "W1011", 10, 11);
+        UUID coveredWindow = window(DOCTOR, DATE, "W1112", 11, 12);
+        UUID pastAppt = appointment(pastWindow, AppointmentStatus.BOOKED_EXPECTED, 1);
+        UUID futureAppt = appointment(futureWindow, AppointmentStatus.CONFIRMED, 1);
+        UUID coveredAppt = appointment(coveredWindow, AppointmentStatus.BOOKED_EXPECTED, 1);
+        Preview draft = service.createPreview(CLINIC, DOCTOR, DATE, null, null,
+                Kind.LEAVE, "sick", "reception");
+        // A second open record still covers 11:00-12:00 after the revoke.
+        service.createPreview(CLINIC, DOCTOR, DATE, LocalTime.of(11, 0), LocalTime.of(12, 0),
+                Kind.BREAK, null, "reception");
+
+        var revocation = service.revoke(CLINIC, draft.unavailability().id(), "Ritu",
+                DATE, LocalTime.of(10, 30));
+
+        assertThat(revocation.alreadyRevoked()).isFalse();
+        assertThat(revocation.patientsNotified()).isFalse();
+        assertThat(revocation.unavailability().status()).isEqualTo(Status.CLOSED);
+        assertThat(revocation.restoredWindowCount()).isEqualTo(1);
+        assertThat(revocation.restoredAppointmentCount()).isEqualTo(1);
+        // Past window/appointment and other-covered window/appointment stand.
+        assertWindowState(pastWindow, false, false, SlotWindowStatus.BLOCKED);
+        assertWindowState(futureWindow, true, true, SlotWindowStatus.AVAILABLE);
+        assertWindowState(coveredWindow, false, false, SlotWindowStatus.BLOCKED);
+        assertThat(statusOf(pastAppt)).isEqualTo(AppointmentStatus.RESCHEDULE_REQUIRED);
+        assertThat(statusOf(futureAppt)).isEqualTo(AppointmentStatus.BOOKED_EXPECTED);
+        assertThat(statusOf(coveredAppt)).isEqualTo(AppointmentStatus.RESCHEDULE_REQUIRED);
+        // Audited with actor + restored count; repeat revoke is a no-op.
+        assertThat(jdbc.sql("SELECT actor || ':' || affected_count FROM t_unavailability_audit_event "
+                        + "WHERE event_type = 'REVOKED'").query(String.class).single())
+                .isEqualTo("Ritu:1");
+        var repeat = service.revoke(CLINIC, draft.unavailability().id(), "Ritu",
+                DATE, LocalTime.of(10, 30));
+        assertThat(repeat.alreadyRevoked()).isTrue();
+        assertThat(repeat.restoredWindowCount()).isZero();
+    }
+
+    @Test
+    void revokeNotifiedRestoresWindowsButKeepsPatientDecisionPending() {
+        UUID win = window(DOCTOR, DATE.plusDays(1), "MORNING", 9, 10);
+        UUID appt = appointment(win, AppointmentStatus.BOOKED_EXPECTED, 1);
+        Preview draft = service.createPreview(CLINIC, DOCTOR, DATE.plusDays(1), null, null,
+                Kind.LEAVE, null, "reception");
+        service.confirm(CLINIC, draft.unavailability().id(), "reception");
+
+        var revocation = service.revoke(CLINIC, draft.unavailability().id(), "reception",
+                DATE, LocalTime.of(10, 0));
+
+        assertThat(revocation.patientsNotified()).isTrue();
+        assertThat(revocation.restoredWindowCount()).isEqualTo(1);
+        assertThat(revocation.restoredAppointmentCount()).isZero();
+        assertWindowState(win, true, true, SlotWindowStatus.AVAILABLE);
+        assertThat(statusOf(appt)).isEqualTo(AppointmentStatus.RESCHEDULE_REQUIRED);
+    }
+
+    @Test
+    void revokeRejectsPastEndedAndUnknownRecords() {
+        DoctorUnavailability past = unavailability.insert(CLINIC, DOCTOR, DATE.minusDays(1),
+                null, null, Kind.LEAVE, null, null);
+        DoctorUnavailability ended = unavailability.insert(CLINIC, DOCTOR, DATE,
+                LocalTime.of(8, 0), LocalTime.of(9, 0), Kind.BREAK, null, null);
+
+        assertThatThrownBy(() -> service.revoke(CLINIC, past.id(), "r", DATE, LocalTime.of(10, 0)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> service.revoke(CLINIC, ended.id(), "r", DATE, LocalTime.of(10, 0)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> service.revoke(CLINIC, UUID.randomUUID(), "r",
+                DATE, LocalTime.of(10, 0)))
+                .isInstanceOf(UnavailabilityNotFoundException.class);
+        assertThatThrownBy(() -> service.revoke(OTHER_CLINIC, past.id(), "r",
+                DATE, LocalTime.of(10, 0)))
+                .isInstanceOf(UnavailabilityNotFoundException.class);
+    }
+
+    @Test
+    void listForDoctorFiltersByRangeAndStatus() {
+        service.createPreview(CLINIC, DOCTOR, DATE, null, null, Kind.LEAVE, null, null);
+        Preview later = service.createPreview(CLINIC, DOCTOR, DATE.plusDays(2),
+                LocalTime.of(11, 0), LocalTime.of(12, 0), Kind.BREAK, null, null);
+        service.revoke(CLINIC, later.unavailability().id(), "r", DATE, LocalTime.of(9, 0));
+
+        assertThat(unavailability.listForDoctor(CLINIC, DOCTOR, null, null, null)).hasSize(2);
+        assertThat(unavailability.listForDoctor(CLINIC, DOCTOR, DATE.plusDays(1), null, null))
+                .hasSize(1);
+        assertThat(unavailability.listForDoctor(CLINIC, DOCTOR, null, DATE, null)).hasSize(1);
+        assertThat(unavailability.listForDoctor(CLINIC, DOCTOR, null, null, Status.CLOSED))
+                .extracting(DoctorUnavailability::id)
+                .containsExactly(later.unavailability().id());
+        assertThat(unavailability.listForDoctor(OTHER_CLINIC, DOCTOR, null, null, null))
+                .isEmpty();
+    }
+
     // ---------- schema / seed helpers (DDL mirrors migrations V2 + V5) ----------
 
     private void createSchema() {
@@ -522,7 +652,7 @@ class UnavailabilityServiceTests {
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     CONSTRAINT chk_unavailability_audit_event_type CHECK (event_type IN (
                         'CREATED', 'PREVIEWED', 'CONFIRMED', 'NOTIFICATIONS_ENQUEUED',
-                        'PATIENT_RESCHEDULED', 'PATIENT_CANCELLED')))
+                        'PATIENT_RESCHEDULED', 'PATIENT_CANCELLED', 'REVOKED')))
                 """).update();
 
     }
