@@ -52,6 +52,16 @@ class CommonHelpersUnitTests {
         assertThatThrownBy(() -> json.fromJson("{not json", Map.class))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("JSON parse failed");
+        assertThatThrownBy(() -> json.readTree("{not json"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("JSON parse failed");
+    }
+
+    @Test
+    void jsonSupportReadsTreeForFieldExtraction() {
+        JsonSupport json = TestJson.support();
+        assertThat(json.readTree("{\"text\":{\"body\":\"hi\"}}")
+                .get("text").get("body").asText()).isEqualTo("hi");
     }
 
     @Test

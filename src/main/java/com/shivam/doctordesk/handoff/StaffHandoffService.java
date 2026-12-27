@@ -240,7 +240,12 @@ public class StaffHandoffService {
             // Implicit takeover: the first staff reply to an unacknowledged
             // episode claims it and stops escalation, audited like an
             // explicit takeover (before the reply row, in audit order).
-            if (episode.isPresent() && episode.get().status() == EpisodeStatus.OPEN) {
+            // A reply from a different staff member than the current owner
+            // (shift handover, portal inbox issue #37) likewise moves
+            // ownership to the replier, so IN_PROGRESS always names the
+            // staff member actually talking to the patient.
+            if (episode.isPresent() && (episode.get().status() == EpisodeStatus.OPEN
+                    || !checkedActor.equals(episode.get().acknowledgedBy()))) {
                 handoffs.insertStaffAction(UUID.randomUUID(), clinic.id(), sessionId,
                         episode.get().id(), session.patientPhone(),
                         StaffActionKind.TAKEOVER, checkedActor, null, null,

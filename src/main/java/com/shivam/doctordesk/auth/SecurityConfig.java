@@ -132,7 +132,10 @@ public class SecurityConfig {
         cors.setAllowedOrigins(properties.corsAllowedOrigins());
         cors.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         cors.setAllowedHeaders(List.of("Authorization", "Content-Type",
-                "X-Admin-Api-Key", "X-Admin-Actor", "Idempotency-Key"));
+                "X-Admin-Api-Key", "X-Admin-Actor", "Idempotency-Key",
+                // Conditional polling of the handoff inbox (issue #37).
+                "If-None-Match"));
+        cors.setExposedHeaders(List.of("ETag"));
         cors.setAllowCredentials(false);
         cors.setMaxAge(3600L);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
