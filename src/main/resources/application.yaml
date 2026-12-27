@@ -58,3 +58,16 @@ notifications:
     retry-base-delay-seconds: ${NOTIFICATION_DISPATCH_RETRY_BASE_DELAY_SECONDS:30}
     retry-max-delay-seconds: ${NOTIFICATION_DISPATCH_RETRY_MAX_DELAY_SECONDS:1800}
     stale-claim-seconds: ${NOTIFICATION_DISPATCH_STALE_CLAIM_SECONDS:300}
+
+  # Non-responder reminder + follow-up tracking (issue #18). A patient who
+  # has not rescheduled/cancelled delay-seconds after the initial notice was
+  # delivered gets exactly one reminder through the same outbox; after that
+  # they stay RESCHEDULE_REQUIRED (never auto-cancelled) on the receptionist
+  # list at GET /api/admin/clinics/<clinicId>/notification-follow-ups, along
+  # with failed deliveries. Set NOTIFICATION_REMINDER_ENABLED=false to pause
+  # reminder scheduling (the follow-up list keeps working).
+  reminder:
+    enabled: ${NOTIFICATION_REMINDER_ENABLED:true}
+    delay-seconds: ${NOTIFICATION_REMINDER_DELAY_SECONDS:10800}
+    poll-interval-ms: ${NOTIFICATION_REMINDER_POLL_INTERVAL_MS:60000}
+    batch-size: ${NOTIFICATION_REMINDER_BATCH_SIZE:100}
