@@ -86,6 +86,19 @@ BOOKED_EXPECTED`, plus `HUMAN_HANDOFF`.
   unacknowledged episodes escalate after the per-clinic delay (default
   15 min), acknowledgement/closing stops escalation, failures are
   recorded and visible via the admin handoff API (issue #25).
+- Staff operate the handoff via the queue API (issue #26): queue of
+  `HUMAN_HANDOFF` sessions oldest-first, takeover (acknowledges the
+  episode), staff reply from the clinic number through the idempotent
+  outbound path (free-form inside the patient's 24h window, approved
+  template outside it), and return-to-bot (session `IDLE`, episode
+  closed, patient notified, booking resumes). Every takeover/reply/
+  return is audited with actor + timestamp (`t_handoff_staff_actions`,
+  V13). Staff actions take the same session-row lock as patient
+  messages and the return transition is version/state-conditional, so
+  a return racing a patient message neither loses it nor double-replies.
+  Pilot auth is the shared admin key plus a self-asserted
+  `X-Admin-Actor`; proper per-user clinic auth (#33) must bind the
+  actor before multi-tenant use.
 - Stale/invalid button taps re-prompt the current step (ids, not titles, drive logic).
 - WhatsApp limits respected: ≤10 list rows, ≤3 buttons, ≤20-char button titles.
 
@@ -175,7 +188,8 @@ PostgreSQL, Flyway migrations V1–V4, UUID PKs, `clinic_id` on clinic-scoped ta
    (429/5xx) using the existing idempotency keys; dead-letter visibility for FAILED.
 5. **Hardening:** unique partial index for one active appointment per
    patient/doctor/date; session-row locking or version check for concurrent
-   messages from the same patient; Actuator + metrics/tracing (booking funnel,
+   messages from the same patient (done for the staff-action race,
+   issue #26; patient messages already serialise on the session lock); Actuator + metrics/tracing (booking funnel,
    handoff rate, send failures); raw-payload retention job; consent capture.
 6. **Multi-tenancy:** Embedded Signup onboarding, per-clinic tokens, admin platform
    for doctor/schedule data (Google Sheet sync as interim input only; DB stays

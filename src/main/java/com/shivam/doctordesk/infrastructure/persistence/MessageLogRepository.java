@@ -1,5 +1,7 @@
 package com.shivam.doctordesk.infrastructure.persistence;
 
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -137,6 +139,49 @@ public class MessageLogRepository {
                 .param("w", wamid)
                 .param("rank", rank)
                 .update();
+    }
+
+    /** One outbound row as staff actions report it (issue #26). */
+    public record OutboundRecord(UUID id, String messageType, String status, String wamid,
+                                 String errorCode, String errorMessage,
+                                 Instant createdAt, Instant updatedAt) {
+    }
+
+    /** The outbound row for one idempotency key, if a send was ever recorded. */
+    public Optional<OutboundRecord> findOutbound(UUID clinicId, String idempotencyKey) {
+        return jdbc.sql("""
+                        SELECT id, message_type, status, wamid, error_code, error_message,
+                               created_at, updated_at
+                        FROM t_outbound_messages
+                        WHERE clinic_id = :c AND idempotency_key = :k
+                        """)
+                .param("c", clinicId).param("k", idempotencyKey)
+                .query((rs, i) -> new OutboundRecord(
+                        rs.getObject("id", UUID.class),
+                        rs.getString("message_type"),
+                        rs.getString("status"),
+                        rs.getString("wamid"),
+                        rs.getString("error_code"),
+                        rs.getString("error_message"),
+                        rs.getTimestamp("created_at").toInstant(),
+                        rs.getTimestamp("updated_at").toInstant()))
+                .optional();
+    }
+
+    /**
+     * When this number last messaged the clinic, from the inbound log —
+     * the evidence for Meta's 24-hour customer-service window (issue #26;
+     * same rule as the staff-alert window in issue #25, never assumed).
+     */
+    public Optional<Instant> latestInboundAt(UUID clinicId, String phone) {
+        return jdbc.sql("""
+                        SELECT MAX(received_at) AS latest FROM t_inbound_messages
+                        WHERE clinic_id = :c AND from_phone = :phone
+                        """)
+                .param("c", clinicId).param("phone", phone)
+                .query(Timestamp.class)
+                .optional()
+                .map(Timestamp::toInstant);
     }
 
     private static String cut(String s, int max) {

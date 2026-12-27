@@ -43,6 +43,13 @@ whatsapp:
     handoff-alert:
       name: ${WA_TEMPLATE_HANDOFF_ALERT_NAME:handoff_receptionist_alert_v1}
       language: ${WA_TEMPLATE_HANDOFF_ALERT_LANGUAGE:en}
+    # Staff reply / return-to-bot notice to the patient (issue #26), used
+    # only when the patient is outside the 24-hour customer-service window;
+    # must be approved in Meta before sends can succeed
+    # (docs/WHATSAPP_TEMPLATES.md).
+    staff-reply:
+      name: ${WA_TEMPLATE_STAFF_REPLY_NAME:handoff_staff_reply_v1}
+      language: ${WA_TEMPLATE_STAFF_REPLY_LANGUAGE:en}
 
 # Pilot admin API (issue #14). No default: when ADMIN_API_KEY is unset the
 # admin endpoints fail closed and reject every request.

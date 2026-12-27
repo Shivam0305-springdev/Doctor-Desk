@@ -16,8 +16,9 @@ import org.springframework.stereotype.Repository;
 
 /**
  * Persistence for human-handoff episodes and staff notifications
- * (migration V12, issue #25), following the {@link NotificationOutboxRepository}
- * JdbcClient + record pattern.
+ * (migration V12, issue #25), the staff handoff queue and the staff-action
+ * audit trail (migration V13, issue #26), following the
+ * {@link NotificationOutboxRepository} JdbcClient + record pattern.
  *
  * <p>An {@link Episode} is created exactly once per handoff entry: the
  * insert is guarded by {@code WHERE NOT EXISTS} an OPEN episode for the
@@ -86,6 +87,43 @@ public class HandoffRepository {
 
     /** A due notification joined with its episode snapshot, ready to dispatch. */
     public record DueNotification(Notification notification, Episode episode) {
+    }
+
+    /** What a staff member did with a handoff session (issue #26). */
+    public enum StaffActionKind {
+        TAKEOVER, STAFF_REPLY, RETURN_TO_BOT
+    }
+
+    /** RECORDED (takeover) -&gt; PENDING (send in flight) -&gt; SENT / FAILED. */
+    public enum StaffActionStatus {
+        RECORDED, PENDING, SENT, FAILED
+    }
+
+    /**
+     * One row of the staff handoff queue: a session in {@code HUMAN_HANDOFF}
+     * joined with its live episode (OPEN preferred over ACKNOWLEDGED, since
+     * an acknowledged emergency episode can coexist with a fresh open one),
+     * the patient row, and the latest inbound message. Episode fields are
+     * null for a legacy session with no live episode; staff can still reply
+     * to and return such a session.
+     */
+    public record QueueEntry(UUID sessionId, UUID clinicId, UUID patientId, String patientName,
+                             String patientPhone, UUID episodeId, EpisodeStatus episodeStatus,
+                             Reason reason, Instant waitingSince, String lastMessage,
+                             String lastMessageType, Instant lastPatientMessageAt,
+                             Instant lastInboundAt, UUID activeAppointmentId,
+                             String appointmentSummary, Instant acknowledgedAt,
+                             String acknowledgedBy, int escalationCount,
+                             long sessionVersion, Instant sessionUpdatedAt) {
+    }
+
+    /** One auditable staff action (takeover / reply / return-to-bot). */
+    public record StaffAction(UUID id, UUID clinicId, UUID sessionId, UUID episodeId,
+                              String patientPhone, StaffActionKind action, String actor,
+                              String idempotencyKey, String outboundIdempotencyKey,
+                              UUID outboundMessageId, StaffActionStatus status,
+                              String messageText, String errorCode, String errorMessage,
+                              Instant createdAt, Instant updatedAt, Instant completedAt) {
     }
 
     /** Snapshot needed to open an episode; built by the conversation layer. */
@@ -614,6 +652,169 @@ public class HandoffRepository {
         return count != null && count > 0;
     }
 
+    // ------------------------------------------------------------ staff queue / actions (issue #26)
+
+    /**
+     * The handoff queue for one clinic: only sessions currently in
+     * {@code HUMAN_HANDOFF}, oldest waiting first (episode opened-at, or
+     * the session's last state change for a legacy session with no live
+     * episode). An emergency episode whose session never entered handoff
+     * is not queued here — it stays on the episode list.
+     */
+    public List<QueueEntry> queue(UUID clinicId, int limit) {
+        return jdbc.sql(QUEUE_SELECT + """
+                         WHERE s.clinic_id = :c AND s.state = 'HUMAN_HANDOFF'
+                         ORDER BY COALESCE(e.opened_at, s.updated_at) ASC, s.id ASC
+                         LIMIT :limit
+                        """)
+                .param("c", clinicId).param("limit", Math.max(1, limit))
+                .query(HandoffRepository::mapQueueEntry).list();
+    }
+
+    /** One queue row by session id; empty when the session is not in handoff. */
+    public Optional<QueueEntry> queueEntry(UUID clinicId, UUID sessionId) {
+        return jdbc.sql(QUEUE_SELECT + """
+                         WHERE s.clinic_id = :c AND s.id = :session AND s.state = 'HUMAN_HANDOFF'
+                        """)
+                .param("c", clinicId).param("session", sessionId)
+                .query(HandoffRepository::mapQueueEntry).optional();
+    }
+
+    /**
+     * The live episode staff actions attach to: OPEN preferred over
+     * ACKNOWLEDGED, newest first within each. Empty for a legacy handoff
+     * session with no episode.
+     */
+    public Optional<Episode> findLiveEpisode(UUID clinicId, String patientPhone) {
+        return jdbc.sql(EPISODE_SELECT + """
+                         WHERE clinic_id = :c AND patient_phone = :phone
+                           AND status IN ('OPEN', 'ACKNOWLEDGED')
+                         ORDER BY CASE status WHEN 'OPEN' THEN 0 ELSE 1 END, opened_at DESC, id
+                         LIMIT 1
+                        """)
+                .param("c", clinicId).param("phone", patientPhone)
+                .query(HandoffRepository::mapEpisode).optional();
+    }
+
+    /**
+     * Staff takeover of an episode: acknowledges it (stopping escalation)
+     * and records the latest taker, so a shift handover updates who owns
+     * the chat. Returns false when the episode is already closed.
+     */
+    public boolean markTakenOver(UUID episodeId, String actor, Instant now) {
+        return jdbc.sql("""
+                        UPDATE t_handoff_episodes
+                        SET status = 'ACKNOWLEDGED', acknowledged_at = :now,
+                            acknowledged_by = :by, next_escalation_at = NULL, updated_at = NOW()
+                        WHERE id = :id AND status IN ('OPEN', 'ACKNOWLEDGED')
+                        """)
+                .param("now", Timestamp.from(now))
+                .param("by", cut(actor, 150))
+                .param("id", episodeId)
+                .update() > 0;
+    }
+
+    /** Inserts one audit row; the caller supplies the id so it can be returned. */
+    public void insertStaffAction(UUID id, UUID clinicId, UUID sessionId, UUID episodeId,
+                                  String patientPhone, StaffActionKind action, String actor,
+                                  String idempotencyKey, String outboundIdempotencyKey,
+                                  StaffActionStatus status, String messageText, Instant now) {
+        jdbc.sql("""
+                        INSERT INTO t_handoff_staff_actions
+                            (id, clinic_id, session_id, episode_id, patient_phone, action, actor,
+                             idempotency_key, outbound_idempotency_key, status, message_text,
+                             created_at, updated_at)
+                        VALUES (:id, :c, :session, CAST(:episode AS uuid), :phone, :action, :actor,
+                                :key, :outKey, :status, :text, :now, :now)
+                        """)
+                .param("id", id).param("c", clinicId).param("session", sessionId)
+                .param("episode", episodeId == null ? null : episodeId.toString(), Types.VARCHAR)
+                .param("phone", patientPhone).param("action", action.name())
+                .param("actor", cut(actor, 150))
+                .param("key", idempotencyKey, Types.VARCHAR)
+                .param("outKey", outboundIdempotencyKey, Types.VARCHAR)
+                .param("status", status.name())
+                .param("text", messageText, Types.VARCHAR)
+                .param("now", Timestamp.from(now))
+                .update();
+    }
+
+    /** The audit row a client Idempotency-Key already created, if any. */
+    public Optional<StaffAction> findStaffAction(UUID clinicId, UUID sessionId,
+                                                 StaffActionKind action, String idempotencyKey) {
+        return jdbc.sql(STAFF_ACTION_SELECT + """
+                         WHERE clinic_id = :c AND session_id = :session
+                           AND action = :action AND idempotency_key = :key
+                        """)
+                .param("c", clinicId).param("session", sessionId)
+                .param("action", action.name()).param("key", idempotencyKey)
+                .query(HandoffRepository::mapStaffAction).optional();
+    }
+
+    public Optional<StaffAction> findStaffActionById(UUID id) {
+        return jdbc.sql(STAFF_ACTION_SELECT + " WHERE id = :id")
+                .param("id", id)
+                .query(HandoffRepository::mapStaffAction).optional();
+    }
+
+    /** Chronological audit trail for one session (staff view). */
+    public List<StaffAction> staffActionsForSession(UUID clinicId, UUID sessionId) {
+        return jdbc.sql(STAFF_ACTION_SELECT + """
+                         WHERE clinic_id = :c AND session_id = :session
+                         ORDER BY seq
+                        """)
+                .param("c", clinicId).param("session", sessionId)
+                .query(HandoffRepository::mapStaffAction).list();
+    }
+
+    /** Chronological audit trail for one episode (episode detail view). */
+    public List<StaffAction> staffActionsForEpisode(UUID episodeId) {
+        return jdbc.sql(STAFF_ACTION_SELECT + " WHERE episode_id = :e ORDER BY seq")
+                .param("e", episodeId)
+                .query(HandoffRepository::mapStaffAction).list();
+    }
+
+    /**
+     * Claims a reply/return audit row for a (re)send: a FAILED row, or a
+     * PENDING row stale since before {@code staleBefore} (the sender died
+     * mid-send). The conditional update makes the claim atomic, so two
+     * staff retrying the same key produce exactly one sender; the derived
+     * outbound idempotency key is the second line of defence.
+     */
+    public boolean claimStaffActionRetry(UUID id, Instant staleBefore, Instant now) {
+        return jdbc.sql("""
+                        UPDATE t_handoff_staff_actions
+                        SET status = 'PENDING', error_code = NULL, error_message = NULL,
+                            completed_at = NULL, updated_at = :now
+                        WHERE id = :id
+                          AND (status = 'FAILED'
+                               OR (status = 'PENDING' AND updated_at <= :stale))
+                        """)
+                .param("id", id).param("now", Timestamp.from(now))
+                .param("stale", Timestamp.from(staleBefore))
+                .update() > 0;
+    }
+
+    /** Records the send outcome of a reply/return audit row. */
+    public void completeStaffAction(UUID id, StaffActionStatus status, UUID outboundMessageId,
+                                    String errorCode, String errorMessage, Instant now) {
+        jdbc.sql("""
+                        UPDATE t_handoff_staff_actions
+                        SET status = :status,
+                            outbound_message_id = CAST(:outbound AS uuid),
+                            error_code = :ec, error_message = :em,
+                            completed_at = :now, updated_at = :now
+                        WHERE id = :id
+                        """)
+                .param("status", status.name())
+                .param("outbound", outboundMessageId == null ? null : outboundMessageId.toString(),
+                        Types.VARCHAR)
+                .param("ec", cut(errorCode, 50), Types.VARCHAR)
+                .param("em", cut(errorMessage, 1000), Types.VARCHAR)
+                .param("now", Timestamp.from(now)).param("id", id)
+                .update();
+    }
+
     // ------------------------------------------------------------ mapping
 
     private static final String CONTACT_SELECT = """
@@ -637,6 +838,105 @@ public class HandoffRepository {
                    created_at, updated_at
             FROM t_handoff_notifications
             """;
+
+    private static final String QUEUE_SELECT = """
+            SELECT s.id AS session_id, s.clinic_id, s.patient_phone, s.version AS session_version,
+                   s.updated_at AS session_updated_at, s.last_inbound_at,
+                   p.id AS patient_id, p.full_name AS patient_name,
+                   e.id AS episode_id, e.status AS episode_status, e.reason, e.patient_name AS episode_patient_name, e.patient_id AS episode_patient_id,
+                   e.opened_at, e.last_message_summary, e.last_patient_message_at,
+                   e.active_appointment_id, e.appointment_summary,
+                   e.acknowledged_at, e.acknowledged_by, e.escalation_count,
+                   (SELECT i.text_body FROM t_inbound_messages i
+                     WHERE i.clinic_id = s.clinic_id AND i.from_phone = s.patient_phone
+                     ORDER BY i.received_at DESC, i.id DESC LIMIT 1) AS last_inbound_text,
+                   (SELECT i.msg_type FROM t_inbound_messages i
+                     WHERE i.clinic_id = s.clinic_id AND i.from_phone = s.patient_phone
+                     ORDER BY i.received_at DESC, i.id DESC LIMIT 1) AS last_inbound_type,
+                   (SELECT i.received_at FROM t_inbound_messages i
+                     WHERE i.clinic_id = s.clinic_id AND i.from_phone = s.patient_phone
+                     ORDER BY i.received_at DESC, i.id DESC LIMIT 1) AS last_inbound_received_at
+            FROM t_chat_sessions s
+            LEFT JOIN t_patient_master p
+                   ON p.clinic_id = s.clinic_id AND p.phone_e164 = s.patient_phone
+            LEFT JOIN t_handoff_episodes e ON e.id = (
+                   SELECT e2.id FROM t_handoff_episodes e2
+                   WHERE e2.clinic_id = s.clinic_id AND e2.patient_phone = s.patient_phone
+                     AND e2.status IN ('OPEN', 'ACKNOWLEDGED')
+                   ORDER BY CASE e2.status WHEN 'OPEN' THEN 0 ELSE 1 END, e2.opened_at DESC, e2.id
+                   LIMIT 1)
+            """;
+
+    private static final String STAFF_ACTION_SELECT = """
+            SELECT id, clinic_id, session_id, episode_id, patient_phone, action, actor,
+                   idempotency_key, outbound_idempotency_key, outbound_message_id, status,
+                   message_text, error_code, error_message, created_at, updated_at, completed_at
+            FROM t_handoff_staff_actions
+            """;
+
+    private static QueueEntry mapQueueEntry(ResultSet rs, int rowNum) throws SQLException {
+        Instant openedAt = instant(rs.getTimestamp("opened_at"));
+        Instant sessionUpdatedAt = instant(rs.getTimestamp("session_updated_at"));
+        Instant lastInboundAt = instant(rs.getTimestamp("last_inbound_received_at"));
+        if (lastInboundAt == null) {
+            lastInboundAt = instant(rs.getTimestamp("last_inbound_at"));
+        }
+        String lastInboundText = rs.getString("last_inbound_text");
+        String lastInboundType = rs.getString("last_inbound_type");
+        String lastMessage = lastInboundText != null && !lastInboundText.isBlank()
+                ? lastInboundText
+                : rs.getString("last_message_summary");
+        if ((lastMessage == null || lastMessage.isBlank()) && lastInboundType != null) {
+            lastMessage = "Unsupported media: " + lastInboundType;
+        }
+        String episodeStatus = rs.getString("episode_status");
+        String reason = rs.getString("reason");
+        return new QueueEntry(
+                rs.getObject("session_id", UUID.class),
+                rs.getObject("clinic_id", UUID.class),
+                rs.getObject("patient_id", UUID.class) != null
+                        ? rs.getObject("patient_id", UUID.class)
+                        : rs.getObject("episode_patient_id", UUID.class),
+                rs.getString("patient_name") != null
+                        ? rs.getString("patient_name") : rs.getString("episode_patient_name"),
+                rs.getString("patient_phone"),
+                rs.getObject("episode_id", UUID.class),
+                episodeStatus == null ? null : EpisodeStatus.valueOf(episodeStatus),
+                reason == null ? null : Reason.valueOf(reason),
+                openedAt != null ? openedAt : sessionUpdatedAt,
+                lastMessage,
+                lastInboundType,
+                instant(rs.getTimestamp("last_patient_message_at")),
+                lastInboundAt,
+                rs.getObject("active_appointment_id", UUID.class),
+                rs.getString("appointment_summary"),
+                instant(rs.getTimestamp("acknowledged_at")),
+                rs.getString("acknowledged_by"),
+                rs.getInt("escalation_count"),
+                rs.getLong("session_version"),
+                sessionUpdatedAt);
+    }
+
+    private static StaffAction mapStaffAction(ResultSet rs, int rowNum) throws SQLException {
+        return new StaffAction(
+                rs.getObject("id", UUID.class),
+                rs.getObject("clinic_id", UUID.class),
+                rs.getObject("session_id", UUID.class),
+                rs.getObject("episode_id", UUID.class),
+                rs.getString("patient_phone"),
+                StaffActionKind.valueOf(rs.getString("action")),
+                rs.getString("actor"),
+                rs.getString("idempotency_key"),
+                rs.getString("outbound_idempotency_key"),
+                rs.getObject("outbound_message_id", UUID.class),
+                StaffActionStatus.valueOf(rs.getString("status")),
+                rs.getString("message_text"),
+                rs.getString("error_code"),
+                rs.getString("error_message"),
+                instant(rs.getTimestamp("created_at")),
+                instant(rs.getTimestamp("updated_at")),
+                instant(rs.getTimestamp("completed_at")));
+    }
 
     private static StaffContact mapContact(ResultSet rs, int rowNum) throws SQLException {
         return new StaffContact(

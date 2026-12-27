@@ -23,6 +23,7 @@ import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.Episod
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.NotificationKind;
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.Notification;
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.NotificationStatus;
+import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.StaffAction;
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.StaffContact;
 import com.shivam.doctordesk.whatsapp.outbound.HandoffAlertTemplate;
 import com.shivam.doctordesk.whatsapp.outbound.OutMsg;
@@ -331,6 +332,11 @@ public class HandoffNotificationService {
 
     public List<Notification> notifications(UUID episodeId) {
         return handoffs.notificationsForEpisode(episodeId);
+    }
+
+    /** Staff takeover/reply/return audit trail for one episode (issue #26). */
+    public List<StaffAction> staffActions(UUID episodeId) {
+        return handoffs.staffActionsForEpisode(episodeId);
     }
 
     /**

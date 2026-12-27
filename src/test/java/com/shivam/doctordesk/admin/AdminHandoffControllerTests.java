@@ -22,6 +22,9 @@ import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.Notifi
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.NotificationKind;
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.NotificationStatus;
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.Reason;
+import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.StaffAction;
+import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.StaffActionKind;
+import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.StaffActionStatus;
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.StaffContact;
 import com.shivam.doctordesk.notification.HandoffNotificationService;
 
@@ -202,6 +205,23 @@ class AdminHandoffControllerTests {
                 .andExpect(jsonPath("$[0].notifications[0].status").value("FAILED"))
                 .andExpect(jsonPath("$[0].notifications[0].lastErrorCode")
                         .value(HandoffNotificationService.NO_STAFF_CONTACT_ERROR_CODE));
+    }
+
+    @Test
+    void episodeDetailIncludesStaffActionAudit() throws Exception {
+        when(handoffs.episode(CLINIC_ID, EPISODE_ID))
+                .thenReturn(Optional.of(episode(EpisodeStatus.ACKNOWLEDGED)));
+        when(handoffs.notifications(EPISODE_ID)).thenReturn(List.of());
+        when(handoffs.staffActions(EPISODE_ID)).thenReturn(List.of(new StaffAction(
+                UUID.randomUUID(), CLINIC_ID, UUID.randomUUID(), EPISODE_ID, "+919800000001",
+                StaffActionKind.TAKEOVER, "reception-1", "key-1", null, null,
+                StaffActionStatus.RECORDED, null, null, null, T0, T0, null)));
+
+        mvc.perform(get(BASE + "/handoff-episodes/" + EPISODE_ID)
+                        .header(AdminApiKeyInterceptor.API_KEY_HEADER, API_KEY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.staffActions[0].action").value("TAKEOVER"))
+                .andExpect(jsonPath("$.staffActions[0].actor").value("reception-1"));
     }
 
     @Test

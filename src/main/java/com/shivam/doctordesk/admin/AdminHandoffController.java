@@ -112,16 +112,26 @@ public class AdminHandoffController {
         }
     }
 
-    /** One handoff episode; {@code notifications} is populated on the detail view. */
+    /**
+     * One handoff episode; {@code notifications} is populated on list and
+     * detail, {@code staffActions} (takeover/reply/return audit, issue
+     * #26) on the detail view.
+     */
     public record EpisodeResponse(
             UUID id, UUID clinicId, UUID patientId, String patientName, String patientPhone,
             Reason reason, String lastMessageSummary, UUID activeAppointmentId,
             String appointmentSummary, EpisodeStatus status, Instant openedAt,
             Instant lastPatientMessageAt, int escalationCount, Instant nextEscalationAt,
             Instant acknowledgedAt, String acknowledgedBy, Instant closedAt, String closeReason,
-            List<NotificationResponse> notifications) {
+            List<NotificationResponse> notifications,
+            List<StaffActionResponse> staffActions) {
 
         static EpisodeResponse from(Episode episode, List<Notification> notifications) {
+            return from(episode, notifications, null);
+        }
+
+        static EpisodeResponse from(Episode episode, List<Notification> notifications,
+                                    List<StaffActionResponse> staffActions) {
             return new EpisodeResponse(episode.id(), episode.clinicId(), episode.patientId(),
                     episode.patientName(), episode.patientPhone(), episode.reason(),
                     episode.lastMessageSummary(), episode.activeAppointmentId(),
@@ -130,7 +140,8 @@ public class AdminHandoffController {
                     episode.nextEscalationAt(), episode.acknowledgedAt(), episode.acknowledgedBy(),
                     episode.closedAt(), episode.closeReason(),
                     notifications == null ? null
-                            : notifications.stream().map(NotificationResponse::from).toList());
+                            : notifications.stream().map(NotificationResponse::from).toList(),
+                    staffActions);
         }
     }
 
@@ -198,7 +209,9 @@ public class AdminHandoffController {
         Episode episode = handoffs.episode(clinicId, episodeId)
                 .orElseThrow(() -> new HandoffNotFoundException(
                         "handoff episode " + episodeId + " not found in clinic"));
-        return EpisodeResponse.from(episode, handoffs.notifications(episode.id()));
+        return EpisodeResponse.from(episode, handoffs.notifications(episode.id()),
+                handoffs.staffActions(episode.id()).stream()
+                        .map(StaffActionResponse::from).toList());
     }
 
     /**

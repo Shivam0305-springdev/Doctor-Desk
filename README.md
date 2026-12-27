@@ -94,6 +94,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 | Booking, cancellation, and atomic seat locking | Implemented |
 | Session timeout and receptionist handoff | Implemented |
 | Receptionist handoff notification (staff WhatsApp alert + escalation) | Implemented in code (issue #25); Meta template approval + staff-contact config pending (see `docs/WHATSAPP_TEMPLATES.md`) |
+| Staff takeover, reply and return-to-bot (handoff queue API) | Implemented in code (issue #26); staff-reply template approval pending for replies outside the 24-hour window |
 | Daily slot-window generator | Implemented (issue #32: schedule templates + holidays, hourly sweep + startup backfill) |
 | Reminder scheduler | Planned |
 | Google Sheet → DB doctor sync | Planned |
@@ -160,6 +161,9 @@ src/main/java/com/shivam/doctordesk/
 │   │   └── audit/               Raw callback audit log (JPA entity + repository)
 │   └── outbound/                Graph API client, message builders, idempotent sender
 ├── conversation/                State machine, session context, reply copy, human handoff
+├── handoff/                     Staff takeover, reply and return-to-bot (issue #26)
+├── notification/                Outbox dispatch, reminders, handoff alerts
+├── admin/                       Pilot admin API (API-key protected)
 ├── booking/                     Seat booking and queue-position logic
 ├── infrastructure/
 │   └── persistence/             JDBC repositories (clinic, booking, session, message log)
@@ -391,6 +395,82 @@ curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/handoff-episodes/<epis
   -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "X-Admin-Actor: reception-1"
 ```
 
+### Staff takeover, reply and return-to-bot (issue #26)
+
+Staff operate the handoff through the queue API (same `X-Admin-Api-Key`
+header; every staff action also requires `X-Admin-Actor` naming the staff
+member for the audit trail — self-asserted under the shared pilot key,
+proper per-user clinic auth is issue #33 and is required before
+multi-tenant use):
+
+```bash
+# Who is waiting, oldest first: patient, reason, waiting since, last
+# message, active appointment, 24-hour window state
+curl "localhost:8080/api/admin/clinics/<clinicId>/handoff-queue" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+
+# Claim the chat (acknowledges the episode, stops escalation)
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/handoff-queue/<sessionId>/takeover" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "X-Admin-Actor: reception-1" \
+  -H "Idempotency-Key: <uuid>"
+
+# Reply to the patient from the clinic number (tracked in the outbound log)
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/handoff-queue/<sessionId>/reply" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "X-Admin-Actor: reception-1" \
+  -H "Idempotency-Key: <uuid>" -H "Content-Type: application/json" \
+  -d '{"text":"Hello, the consultation fee is Rs 500."}'
+
+# Hand back to the bot: session IDLE, patient notified, booking resumes
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/handoff-queue/<sessionId>/return-to-bot" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "X-Admin-Actor: reception-1" \
+  -H "Idempotency-Key: <uuid>"
+
+# Takeover / reply / return audit trail for the session
+curl "localhost:8080/api/admin/clinics/<clinicId>/handoff-queue/<sessionId>/audit" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+```
+
+Behaviour, defined:
+
+- **Queue** lists only sessions currently in `HUMAN_HANDOFF` for the
+  clinic, oldest waiting first, with patient, reason, waiting since,
+  last patient message, active appointment (episode snapshot) and
+  whether the patient's 24-hour customer-service window is open. A
+  legacy handoff session with no live episode is still listed and can
+  be replied to / returned.
+- **Takeover** acknowledges the live episode (escalation stops, latest
+  taker recorded for shift handover). A first staff reply to an
+  unacknowledged episode takes over implicitly. Both are audited.
+- **Staff reply** goes through the same idempotent outbound path as bot
+  messages: free-form text only inside the patient's 24-hour window
+  (checked against the inbound log), otherwise the approved Utility
+  template `handoff_staff_reply_v1` (see
+  [`docs/WHATSAPP_TEMPLATES.md`](docs/WHATSAPP_TEMPLATES.md)). The
+  response carries the audit id, delivery status and wamid; a recorded
+  `FAILED` delivery can be retried with the same `Idempotency-Key`
+  without ever messaging the patient twice.
+- **Return-to-bot** sets the session `IDLE` with an empty context,
+  closes the episode (`RETURNED_TO_BOT`) and notifies the patient
+  ("You're back with the booking assistant — type menu anytime"), so
+  booking resumes normally. The state change commits before the notice
+  is sent, so booking resumes even if the notice fails (retry it with
+  the same `Idempotency-Key` while the patient is still idle). The
+  patient-initiated `menu` exit and the 12-hour timeout are unchanged.
+- **Audit trail** (`t_handoff_staff_actions`, migration V13): every
+  takeover, reply and return records actor + timestamp, the reply text,
+  and the delivery outcome; also visible as `staffActions` on the
+  episode detail view. No silent state changes.
+- **Concurrency:** staff actions lock the session row exactly like the
+  conversation flow, and the return transition is version/state
+  conditional, so a return racing a patient message neither loses the
+  message nor double-replies, and a double return sends one notice.
+  Sends happen after the locking transaction commits, so Meta latency
+  never holds the session lock.
+- Errors are RFC 9457 problem JSON: 400 invalid (including a missing
+  `X-Admin-Actor`), 404 unknown clinic/session, 409 session not in
+  handoff or an idempotency-key conflict. New actions answer 201,
+  idempotent replays 200.
+
 ### Admin API: doctor schedule templates, holidays, and slot generation (issue #32)
 
 Bookable windows are generated automatically from recurring schedule
@@ -536,6 +616,8 @@ The pilot schema is created by Flyway and uses `clinic_id` on clinic-scoped reco
 | `t_incoming_payload_log` | Raw Meta callback audit data |
 | `t_inbound_messages` | Normalized inbound message and delivery deduplication |
 | `t_outbound_messages` | Outbound message traces and idempotency keys |
+| `t_handoff_episodes` / `t_handoff_notifications` | Handoff episodes and staff alerts (issue #25) |
+| `t_handoff_staff_actions` | Staff takeover/reply/return audit trail (issue #26) |
 
 ---
 
@@ -554,7 +636,7 @@ A deterministic **state machine** (`conversation.ConversationService`) drives bo
 | any | | "reception" or **anything outside the template flow** | `HUMAN_HANDOFF` |
 
 Rules:
-- Unrecognised free text and unsupported media (image, voice, location, …) are handed to a human (`HUMAN_HANDOFF`) and alert the clinic's staff number(s) exactly once per episode (issue #25; unacknowledged episodes escalate after the clinic's delay, default 15 min). The bot stays silent until the patient types "menu" or the 12-hour handoff timeout expires. Emergency keywords also alert staff immediately while keeping the conversation state.
+- Unrecognised free text and unsupported media (image, voice, location, …) are handed to a human (`HUMAN_HANDOFF`) and alert the clinic's staff number(s) exactly once per episode (issue #25; unacknowledged episodes escalate after the clinic's delay, default 15 min). The bot stays silent until staff return the chat to the bot (issue #26), the patient types "menu", or the 12-hour handoff timeout expires. Emergency keywords also alert staff immediately while keeping the conversation state.
 - **Exception, date step:** typed text is read as a date (day first; a missing year means the next occurrence). Unreadable text or a date outside today + 6 days re-prompts with the date list instead of handing off. Media and "reception" still hand off.
 - Stale or invalid button taps re-prompt the current step.
 - Booking steps reset after 30 minutes of inactivity.
