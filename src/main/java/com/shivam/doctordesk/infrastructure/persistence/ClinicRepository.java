@@ -48,6 +48,18 @@ public class ClinicRepository {
                 .optional();
     }
 
+    /** Every active clinic, for background jobs that sweep all clinics (issue #32). */
+    public List<Clinic> findAllActive() {
+        return jdbc.sql("""
+                        SELECT id, name, wa_phone_number_id, wa_display_phone, timezone, slot_duration_mins
+                        FROM t_clinic_master
+                        WHERE is_active = TRUE
+                        ORDER BY name
+                        """)
+                .query(ClinicRepository::mapClinic)
+                .list();
+    }
+
     public List<Doctor> findActiveDoctors(UUID clinicId) {
         return jdbc.sql("""
                         SELECT id, name, specialization

@@ -38,6 +38,7 @@ import com.shivam.doctordesk.whatsapp.outbound.OutMsg;
 import static com.shivam.doctordesk.support.OutMsgs.allOptionIds;
 import static com.shivam.doctordesk.support.OutMsgs.body;
 import static com.shivam.doctordesk.support.OutMsgs.optionIds;
+import static com.shivam.doctordesk.support.OutMsgs.optionTitles;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -81,6 +82,19 @@ class ConversationServiceUnitTests {
 
         when(messageLog.insertInbound(eq(CLINIC.id()), any())).thenReturn(true);
         when(booking.resolvePatient(eq(CLINIC.id()), eq(PHONE), any())).thenReturn(new Patient(PATIENT_ID, "Test Patient", "PATIENT_CONFIRMED"));
+        // Default: every horizon date has a bookable window (issue #32 tests override).
+        when(booking.findBookableDates(any(), any(), any(), any(), any())).thenAnswer(invocation -> {
+            LocalDate from = invocation.getArgument(2);
+            LocalDate to = invocation.getArgument(3);
+            if (from == null || to == null) {
+                return List.of(); // re-stubbing with matchers invokes the old answer
+            }
+            java.util.List<LocalDate> dates = new java.util.ArrayList<>();
+            for (LocalDate d = from; !d.isAfter(to); d = d.plusDays(1)) {
+                dates.add(d);
+            }
+            return dates;
+        });
         when(clinics.findDoctor(CLINIC.id(), DR_A.id())).thenReturn(Optional.of(DR_A));
         when(clinics.findDoctor(CLINIC.id(), DR_B.id())).thenReturn(Optional.of(DR_B));
         givenSession(State.IDLE, SessionContext.empty(), Duration.ZERO);
@@ -508,6 +522,56 @@ class ConversationServiceUnitTests {
             List<OutMsg> out = service.handle(CLINIC, reply(dateId(today)));
 
             assertThat(allOptionIds(out)).contains("win_" + later.id()).doesNotContain("win_" + ended.id());
+        }
+
+        @Test
+        void dateListOnlyOffersDatesWithBookableWindows() {
+            // Issue #32: today and +2 have no bookable window (weekly off /
+            // holiday / all past), so they are not offered, and the first
+            // offered date is still labelled Tomorrow, not Today.
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A));
+            when(booking.findBookableDates(any(), any(), any(), any(), any()))
+                    .thenReturn(List.of(tomorrow(), tomorrow().plusDays(2)));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("book"));
+
+            assertThat(optionIds(out.get(0))).containsExactly(
+                    dateId(tomorrow()), dateId(tomorrow().plusDays(2)), "menu");
+            assertThat(optionTitles(out.get(0)).get(0)).startsWith("Tomorrow");
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+        }
+
+        @Test
+        void dateListWithNoBookableDatesSaysSoPlainly() {
+            when(clinics.findActiveDoctors(CLINIC.id())).thenReturn(List.of(DR_A));
+            when(booking.findBookableDates(any(), any(), any(), any(), any()))
+                    .thenReturn(List.of());
+
+            List<OutMsg> out = service.handle(CLINIC, reply("book"));
+
+            assertThat(optionIds(out.get(0))).containsExactly("menu");
+            assertThat(body(out.get(0))).contains("no available slots in the next 7 days");
+            assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
+        }
+
+        @Test
+        void staleTapOnPastWindowTodayBouncesToWindowList() {
+            LocalDate today = LocalDate.now(ZONE);
+            SessionContext ctx = SessionContext.empty().withDoctor(DR_A.id()).withDate(today.toString());
+            givenSession(State.AWAITING_WINDOW, ctx, Duration.ZERO);
+            SlotWindow ended = new SlotWindow(UUID.randomUUID(), DR_A.id(), today, "E",
+                    LocalTime.MIN, LocalTime.MIN.plusNanos(1), 5, 0);
+            SlotWindow later = new SlotWindow(UUID.randomUUID(), DR_A.id(), today, "L",
+                    LocalTime.of(23, 58), LocalTime.MAX, 5, 0);
+            when(booking.findWindow(CLINIC.id(), ended.id())).thenReturn(Optional.of(ended));
+            when(booking.findOpenWindows(CLINIC.id(), DR_A.id(), today)).thenReturn(List.of(ended, later));
+
+            List<OutMsg> out = service.handle(CLINIC, reply("win_" + ended.id()));
+
+            assertThat(body(out.get(0))).contains("already passed");
+            assertThat(optionIds(out.get(1))).containsExactly("win_" + later.id());
+            assertThat(savedState()).isEqualTo(State.AWAITING_WINDOW);
+            verify(bookingService, never()).book(any(), any(), any(), any(), any());
         }
 
         @Test

@@ -71,3 +71,15 @@ notifications:
     delay-seconds: ${NOTIFICATION_REMINDER_DELAY_SECONDS:10800}
     poll-interval-ms: ${NOTIFICATION_REMINDER_POLL_INTERVAL_MS:60000}
     batch-size: ${NOTIFICATION_REMINDER_BATCH_SIZE:100}
+
+# Automatic slot-window generation from doctor schedule templates (issue #32).
+# An hourly idempotent sweep (plus a startup backfill) generates bookable
+# windows from the clinic-local today through horizon-days ahead (default 14)
+# from t_doctor_schedule, respecting clinic holidays and doctor
+# unavailability; template/holiday edits through the admin API reconcile
+# immediately. Set SLOT_GENERATION_ENABLED=false to pause the sweep/backfill
+# (admin edits and the manual-run endpoint still generate).
+slot-generation:
+  enabled: ${SLOT_GENERATION_ENABLED:true}
+  horizon-days: ${SLOT_GENERATION_HORIZON_DAYS:14}
+  poll-interval-ms: ${SLOT_GENERATION_POLL_INTERVAL_MS:3600000}

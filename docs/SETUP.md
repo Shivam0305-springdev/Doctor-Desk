@@ -87,7 +87,7 @@ curl -i "http://localhost:8080/webhook?hub.mode=subscribe&hub.verify_token=$WA_V
 
 ## Operational notes
 
-- Pilot seed windows are dated; a daily window generator is still required for production use.
+- Pilot seed windows are dated; for production, define doctor schedule templates through the admin API (issue #32) and windows are generated automatically 14 days ahead (see README).
 - The atomic booking update prevents two patients from taking the final seat.
 - A session is locked while a patient message is processed.
 - Sending occurs after the database transaction commits.

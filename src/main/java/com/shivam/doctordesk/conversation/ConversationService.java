@@ -11,7 +11,6 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.stream.IntStream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -53,7 +52,9 @@ import com.shivam.doctordesk.whatsapp.inbound.InboundMessage.Kind;
  * appointment id in the session context; confirm then books the replacement and cancels the
  * original atomically (BookingService.reschedule), so abandoning or failing the flow never
  * loses the existing booking.
- * AWAITING_DOCTOR is skipped when there is only one doctor. Dates are limited to today plus the next 6 days.
+ * AWAITING_DOCTOR is skipped when there is only one doctor. Dates are limited to today plus the next 6 days,
+ * and the date list only offers dates with at least one bookable window (issue #32); today's windows
+ * that have already ended are never offered, and a stale tap on one is bounced back to the window list.
  * Unrecognised free text or unsupported media moves the session to HUMAN_HANDOFF, except at AWAITING_DATE,
  * where typed text is read as a date and unreadable input re-prompts.
  */
@@ -288,6 +289,10 @@ public class ConversationService {
                     && ctx.doctorId() != null && ctx.date() != null
                     && window.get().doctorId().toString().equals(ctx.doctorId())
                     && window.get().date().toString().equals(ctx.date());
+            if (matchesContext && isPast(clinic, window.get())) {
+                return toWindows(clinic, patientId, ctx.withWindow(null))
+                        .withPrefix(Replies.windowPast());
+            }
             if (matchesContext && window.get().seatsLeft() > 0) {
                 return toNameOrConfirm(clinic, patient, ctx.withWindow(window.get().id().toString()), window.get());
             }
@@ -329,6 +334,7 @@ public class ConversationService {
 
     private Step confirmFromContext(Clinic clinic, UUID patientId, SessionContext ctx) {
         return parseUuid(ctx.windowId()).flatMap(w -> booking.findWindow(clinic.id(), w))
+                .filter(w -> !isPast(clinic, w))
                 .map(w -> toConfirm(clinic, ctx, w))
                 .orElseGet(() -> toWindows(clinic, patientId, ctx.withWindow(null)));
     }
@@ -350,6 +356,14 @@ public class ConversationService {
                         : startBooking(clinic, patientId);
             }
             String doctorName = clinics.findDoctor(clinic.id(), doctorId.get()).map(Doctor::name).orElse("Doctor");
+
+            // The window may have ended while the patient was confirming;
+            // never book a past window (a reschedule's original is untouched).
+            Optional<SlotWindow> chosen = booking.findWindow(clinic.id(), windowId.get());
+            if (chosen.isPresent() && isPast(clinic, chosen.get())) {
+                return toWindows(clinic, patientId, ctx.withWindow(null))
+                        .withPrefix(Replies.windowPast());
+            }
 
             if (ctx.rescheduleAppointmentId() != null) {
                 Optional<UUID> originalId = parseUuid(ctx.rescheduleAppointmentId());
@@ -417,7 +431,8 @@ public class ConversationService {
         String effectiveIntro = intro != null ? intro
                 : ctx.rescheduleAppointmentId() != null ? Replies.rescheduleLine() : null;
         return Step.of(State.AWAITING_DATE, ctx,
-                Replies.dateChoice(doctor.name(), bookableDates(clinic), effectiveIntro,
+                Replies.dateChoice(doctor.name(), bookableDates(clinic, doctor.id()),
+                        LocalDate.now(clinic.zone()), effectiveIntro,
                         hasRescheduleAlternatives(clinic, patientId, ctx)));
     }
 
@@ -444,7 +459,8 @@ public class ConversationService {
         List<SlotWindow> open = openWindows(clinic, doctor.get().id(), date);
         if (open.isEmpty()) {
             return Step.of(State.AWAITING_DATE, ctx.withDate(null).withWindow(null),
-                    Replies.dateChoice(doctor.get().name(), bookableDates(clinic),
+                    Replies.dateChoice(doctor.get().name(), bookableDates(clinic, doctor.get().id()),
+                            LocalDate.now(clinic.zone()),
                             Replies.noSlotsLine(date), hasRescheduleAlternatives(clinic, patientId, ctx)));
         }
         return Step.of(State.AWAITING_WINDOW, ctx.withWindow(null),
@@ -609,10 +625,24 @@ public class ConversationService {
 
     // ------------------------------------------------------------------ helpers
 
-    /** Today plus the next BOOKING_DAYS - 1 days, in the clinic's time zone. */
-    private static List<LocalDate> bookableDates(Clinic clinic) {
+    /**
+     * Dates in the booking horizon (today plus the next BOOKING_DAYS - 1
+     * days, clinic-local) that have at least one bookable window for the
+     * doctor (issue #32). Today only counts while a window is still to end,
+     * so weekly-off days, holidays, fully-booked days and a today whose
+     * windows have all passed are simply not offered.
+     */
+    private List<LocalDate> bookableDates(Clinic clinic, UUID doctorId) {
         LocalDate today = LocalDate.now(clinic.zone());
-        return IntStream.range(0, BOOKING_DAYS).mapToObj(today::plusDays).toList();
+        return booking.findBookableDates(clinic.id(), doctorId, today,
+                today.plusDays(BOOKING_DAYS - 1L), LocalTime.now(clinic.zone()));
+    }
+
+    /** True when the window is entirely in the past in clinic-local time. */
+    private static boolean isPast(Clinic clinic, SlotWindow window) {
+        LocalDate today = LocalDate.now(clinic.zone());
+        return window.date().isBefore(today)
+                || (window.date().equals(today) && !window.end().isAfter(LocalTime.now(clinic.zone())));
     }
 
     private static Optional<LocalDate> parseDate(String iso) {
@@ -624,12 +654,13 @@ public class ConversationService {
     }
 
     private List<SlotWindow> openWindows(Clinic clinic, UUID doctorId, LocalDate date) {
-        List<SlotWindow> all = booking.findOpenWindows(clinic.id(), doctorId, date);
-        if (!date.equals(LocalDate.now(clinic.zone()))) {
-            return all;
+        if (date.isBefore(LocalDate.now(clinic.zone()))) {
+            return List.of();
         }
-        LocalTime nowLocal = LocalTime.now(clinic.zone());
-        return all.stream().filter(w -> w.end().isAfter(nowLocal)).toList(); // Do not show windows that have already started
+        List<SlotWindow> all = booking.findOpenWindows(clinic.id(), doctorId, date);
+        // Past windows today are not offered (issue #32): a window counts
+        // only while it has not ended yet in clinic-local time.
+        return all.stream().filter(w -> !isPast(clinic, w)).toList();
     }
 
     private SessionContext readContext(String contextJson) {

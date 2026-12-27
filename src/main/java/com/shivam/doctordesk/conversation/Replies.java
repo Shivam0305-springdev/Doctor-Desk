@@ -84,32 +84,35 @@ final class Replies {
     }
 
     /**
-     * List of bookable dates (first = today). Row ids are date_<yyyy-MM-dd>;
-     * patients may also type a date. While rescheduling with a
-     * same-specialization alternative available, a {@code change_doctor}
-     * row lets the patient switch doctor without losing the original
-     * appointment (issue #17).
+     * List of bookable dates (issue #32: only dates with at least one
+     * bookable window, so today/tomorrow may be absent; labels are computed
+     * against {@code today}, not list position). Row ids are
+     * date_<yyyy-MM-dd>; patients may also type a date. An empty list says
+     * so plainly instead of offering days with no slots. While rescheduling
+     * with a same-specialization alternative available, a
+     * {@code change_doctor} row lets the patient switch doctor without
+     * losing the original appointment (issue #17).
      */
-    static OutMsg dateChoice(String doctorName, List<LocalDate> dates, String intro,
-                             boolean offerDoctorChange) {
+    static OutMsg dateChoice(String doctorName, List<LocalDate> dates, LocalDate today,
+                             String intro, boolean offerDoctorChange) {
         String body = (intro == null ? "" : intro + "\n\n")
-                + doctorName + " appointment.\nWhich day? Choose below or type a date (e.g. "
-                + DATE_EXAMPLE + ")." + BACK_HINT;
+                + (dates.isEmpty()
+                        ? doctorName + " has no available slots in the next 7 days. "
+                                + "Please try again later or talk to reception." + BACK_HINT
+                        : doctorName + " appointment.\nWhich day? Choose below or type a date (e.g. "
+                                + DATE_EXAMPLE + ")." + BACK_HINT);
         List<Row> rows = new ArrayList<>();
-        for (int i = 0; i < dates.size(); i++) {
-            LocalDate d = dates.get(i);
-            String title = switch (i) {
-                case 0 -> "Today (" + d.format(Fmt.SHORT_DATE) + ")";
-                case 1 -> "Tomorrow (" + d.format(Fmt.SHORT_DATE) + ")";
-                default -> d.format(Fmt.DAY_DATE);
-            };
+        for (LocalDate d : dates) {
+            String title = d.equals(today) ? "Today (" + d.format(Fmt.SHORT_DATE) + ")"
+                    : d.equals(today.plusDays(1)) ? "Tomorrow (" + d.format(Fmt.SHORT_DATE) + ")"
+                    : d.format(Fmt.DAY_DATE);
             rows.add(new Row("date_" + d, title, null));
         }
         if (offerDoctorChange) {
             rows.add(new Row("change_doctor", "Change doctor", "Same-specialization doctors"));
         }
         rows.add(new Row("menu", "Main menu", null));
-        return MessageFactory.list(body, "Choose date", "Next " + dates.size() + " days", rows);
+        return MessageFactory.list(body, "Choose date", "Available days", rows);
     }
 
     static OutMsg dateNotUnderstood() {
@@ -228,6 +231,10 @@ final class Replies {
 
     static OutMsg windowFull() {
         return MessageFactory.text("Sorry, this time window is now full. Please choose another below 👇");
+    }
+
+    static OutMsg windowPast() {
+        return MessageFactory.text("Sorry, this time window has already passed. Please choose another below 👇");
     }
 
     static OutMsg noAppointments() {
