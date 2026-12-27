@@ -113,3 +113,29 @@ slot-generation:
   enabled: ${SLOT_GENERATION_ENABLED:true}
   horizon-days: ${SLOT_GENERATION_HORIZON_DAYS:14}
   poll-interval-ms: ${SLOT_GENERATION_POLL_INTERVAL_MS:3600000}
+
+# Clinic authentication / RBAC (issue #33). AUTH_JWT_SECRET signs the
+# short-lived portal access tokens (HS256, >= 32 chars); when unset an
+# ephemeral per-boot key is used and restarts log the portal out, so set
+# it in production. CORS is limited to the DoctorDesk frontend origins.
+# Bootstrap: set AUTH_BOOTSTRAP_CLINIC_ID + AUTH_BOOTSTRAP_EMAIL (or
+# _PHONE) + AUTH_BOOTSTRAP_PASSWORD once to seed the first clinic ADMIN
+# (idempotent), or create users via POST /api/admin/clinics/<id>/users
+# with the admin API key. See docs/CLINIC_AUTH.md.
+auth:
+  jwt-secret: ${AUTH_JWT_SECRET:}
+  issuer: ${AUTH_JWT_ISSUER:doctor-desk}
+  access-token-ttl-seconds: ${AUTH_ACCESS_TOKEN_TTL_SECONDS:900}
+  refresh-token-ttl-seconds: ${AUTH_REFRESH_TOKEN_TTL_SECONDS:1209600}
+  password-reset-ttl-seconds: ${AUTH_PASSWORD_RESET_TTL_SECONDS:1800}
+  max-failed-login-attempts: ${AUTH_MAX_FAILED_LOGIN_ATTEMPTS:5}
+  lockout-seconds: ${AUTH_LOCKOUT_SECONDS:900}
+  login-rate-limit-per-window: ${AUTH_LOGIN_RATE_LIMIT_PER_WINDOW:20}
+  login-rate-limit-window-seconds: ${AUTH_LOGIN_RATE_LIMIT_WINDOW_SECONDS:300}
+  cors-allowed-origins: ${AUTH_CORS_ALLOWED_ORIGINS:https://doctor-desk-pi.vercel.app,http://localhost:3000,http://localhost:5173}
+  password-reset-base-url: ${AUTH_PASSWORD_RESET_BASE_URL:}
+  bootstrap-clinic-id: ${AUTH_BOOTSTRAP_CLINIC_ID:}
+  bootstrap-name: ${AUTH_BOOTSTRAP_NAME:}
+  bootstrap-email: ${AUTH_BOOTSTRAP_EMAIL:}
+  bootstrap-phone: ${AUTH_BOOTSTRAP_PHONE:}
+  bootstrap-password: ${AUTH_BOOTSTRAP_PASSWORD:}

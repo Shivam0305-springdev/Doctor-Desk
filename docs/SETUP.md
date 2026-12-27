@@ -21,6 +21,7 @@ The application package root is `com.shivam.doctordesk`:
 - `conversation` — state machine, replies, human handoff
 - `booking` — seat booking and queue position
 - `infrastructure.persistence` — JDBC repositories
+- `auth` — clinic login/RBAC (issue #33): JWT + rotating refresh tokens, roles, password reset; see `docs/CLINIC_AUTH.md`
 - `config`, `common` — Spring configuration and shared helpers
 - `dev` — local-only test sender, active only with the `dev` profile
 

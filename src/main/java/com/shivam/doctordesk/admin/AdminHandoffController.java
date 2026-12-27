@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.shivam.doctordesk.auth.ClinicPrincipal;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.Episode;
 import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.EpisodeStatus;
@@ -230,7 +231,7 @@ public class AdminHandoffController {
         if (existing.status() == EpisodeStatus.CLOSED) {
             throw new IllegalStateException("handoff episode " + episodeId + " is already closed");
         }
-        Episode acknowledged = handoffs.acknowledge(clinicId, episodeId, actor)
+        Episode acknowledged = handoffs.acknowledge(clinicId, episodeId, ClinicPrincipal.actorOr(actor))
                 .orElseThrow(() -> new IllegalStateException(
                         "handoff episode " + episodeId + " could not be acknowledged"));
         return EpisodeResponse.from(acknowledged, handoffs.notifications(acknowledged.id()));

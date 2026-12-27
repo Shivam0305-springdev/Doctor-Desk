@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.shivam.doctordesk.auth.ClinicPrincipal;
 import com.shivam.doctordesk.handoff.StaffHandoffService;
 import com.shivam.doctordesk.handoff.StaffHandoffService.QueueItem;
 import com.shivam.doctordesk.handoff.StaffHandoffService.ReplyResult;
@@ -152,7 +153,7 @@ public class AdminStaffHandoffController {
             @RequestHeader(value = "X-Admin-Actor", required = false) String actor,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         Clinic clinic = requireClinic(clinicId);
-        TakeoverResult result = staff.takeover(clinic, sessionId, actor, idempotencyKey);
+        TakeoverResult result = staff.takeover(clinic, sessionId, ClinicPrincipal.actorOr(actor), idempotencyKey);
         return ResponseEntity.status(result.replayed() ? HttpStatus.OK : HttpStatus.CREATED)
                 .body(TakeoverResponse.from(result));
     }
@@ -164,7 +165,7 @@ public class AdminStaffHandoffController {
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @Valid @RequestBody ReplyRequest request) {
         Clinic clinic = requireClinic(clinicId);
-        ReplyResult result = staff.reply(clinic, sessionId, actor, request.text(), idempotencyKey);
+        ReplyResult result = staff.reply(clinic, sessionId, ClinicPrincipal.actorOr(actor), request.text(), idempotencyKey);
         return ResponseEntity.status(result.replayed() ? HttpStatus.OK : HttpStatus.CREATED)
                 .body(ReplyResponse.from(result));
     }
@@ -175,7 +176,7 @@ public class AdminStaffHandoffController {
             @RequestHeader(value = "X-Admin-Actor", required = false) String actor,
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey) {
         Clinic clinic = requireClinic(clinicId);
-        ReturnResult result = staff.returnToBot(clinic, sessionId, actor, idempotencyKey);
+        ReturnResult result = staff.returnToBot(clinic, sessionId, ClinicPrincipal.actorOr(actor), idempotencyKey);
         return ResponseEntity.status(result.replayed() ? HttpStatus.OK : HttpStatus.CREATED)
                 .body(ReturnResponse.from(result));
     }
