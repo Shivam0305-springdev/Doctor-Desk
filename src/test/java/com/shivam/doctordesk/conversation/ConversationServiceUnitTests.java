@@ -67,6 +67,7 @@ class ConversationServiceUnitTests {
     private MessageLogRepository messageLog;
     private BookingService bookingService;
     private HandoffNotifier handoff;
+    private com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository directory;
     private JsonSupport json;
     private ConversationService service;
 
@@ -79,7 +80,9 @@ class ConversationServiceUnitTests {
         bookingService = mock(BookingService.class);
         handoff = mock(HandoffNotifier.class);
         json = TestJson.support();
-        service = new ConversationService(clinics, booking, sessions, messageLog, bookingService, handoff, json);
+        directory = mock(com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository.class);
+        service = new ConversationService(clinics, booking, sessions, messageLog, bookingService, handoff,
+                directory, json);
 
         when(messageLog.insertInbound(eq(CLINIC.id()), any())).thenReturn(true);
         when(booking.resolvePatient(eq(CLINIC.id()), eq(PHONE), any())).thenReturn(new Patient(PATIENT_ID, "Test Patient", "PATIENT_CONFIRMED"));
@@ -1391,5 +1394,35 @@ class ConversationServiceUnitTests {
             assertThat(body(duplicate.get(0))).contains("no longer active").contains("No change was made");
             assertThat(optionIds(duplicate.get(1))).containsExactly("book", "myappts", "reception");
         }
+    }
+
+    @Test
+    void stopRecordsOptOutAuditsAndConfirmsOnce() {
+        when(directory.setOptedOutByPhone(eq(CLINIC.id()), eq(PHONE), eq(true), eq("STOP"), any()))
+                .thenReturn(List.of(PATIENT_ID));
+
+        List<OutMsg> out = service.handle(CLINIC, text("STOP"));
+
+        assertThat(out).hasSize(1);
+        assertThat(out.get(0).optOutExempt()).isTrue();
+        assertThat(out.get(0).content().toString()).contains("unsubscribed");
+        verify(directory).recordAudit(eq(CLINIC.id()), eq(null), eq(null), eq("PATIENT"),
+                eq(com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository
+                        .AuditEventType.PATIENT_OPT_OUT_CHANGED),
+                eq(PATIENT_ID), eq("optedOut=true source=STOP"));
+    }
+
+    @Test
+    void startOptsBackInWhenOptedOutAndIsMenuOtherwise() {
+        when(directory.isOptedOut(CLINIC.id(), PHONE)).thenReturn(true);
+        when(directory.setOptedOutByPhone(eq(CLINIC.id()), eq(PHONE), eq(false), eq("STOP"), any()))
+                .thenReturn(List.of(PATIENT_ID));
+
+        List<OutMsg> out = service.handle(CLINIC, text("start"));
+
+        assertThat(out).hasSize(2);
+        assertThat(out.get(0).content().toString()).contains("subscribed");
+        verify(directory).setOptedOutByPhone(eq(CLINIC.id()), eq(PHONE), eq(false),
+                eq("STOP"), any());
     }
 }

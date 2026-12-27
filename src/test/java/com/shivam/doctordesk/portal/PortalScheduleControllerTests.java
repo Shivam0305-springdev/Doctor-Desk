@@ -62,6 +62,7 @@ class PortalScheduleControllerTests {
     private static final LocalDate MONDAY = LocalDate.of(2026, 12, 28);
 
     private PortalScheduleService service;
+    private PortalDirectoryService directory;
     private MockMvc mvc;
 
     private DoctorView doctor() {
@@ -94,12 +95,13 @@ class PortalScheduleControllerTests {
     @BeforeEach
     void setUp() {
         service = mock(PortalScheduleService.class);
+        directory = mock(PortalDirectoryService.class);
         LocalValidatorFactoryBean validator = new LocalValidatorFactoryBean();
         validator.afterPropertiesSet();
         mvc = MockMvcBuilders
                 .standaloneSetup(new PortalDoctorController(service),
                         new PortalSlotController(service),
-                        new PortalClinicController(service))
+                        new PortalClinicController(directory))
                 .setControllerAdvice(new PortalApiExceptionHandler())
                 .setValidator(validator)
                 .build();
@@ -230,14 +232,14 @@ class PortalScheduleControllerTests {
 
     @Test
     void clinicSettingsIncludeSlotDurationMins() throws Exception {
-        when(service.getClinic(any()))
+        when(directory.getClinic(any()))
                 .thenReturn(new ClinicView(CLINIC, "City Clinic", "Asia/Kolkata",
                         "+919800000000", 20));
         mvc.perform(get("/api/clinic"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.slotDurationMins").value(20));
 
-        when(service.patchClinic(any(), any()))
+        when(directory.patchClinic(any(), any()))
                 .thenReturn(new ClinicView(CLINIC, "City Clinic", "Asia/Kolkata",
                         "+919800000000", 10));
         mvc.perform(patch("/api/clinic")

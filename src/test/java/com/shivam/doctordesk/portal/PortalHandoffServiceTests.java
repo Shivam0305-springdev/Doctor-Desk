@@ -866,7 +866,9 @@ class PortalHandoffServiceTests {
         when(booking.findBookableDates(eq(CLINIC_ID), eq(doctorId), any(), any(), any()))
                 .thenReturn(List.of(LocalDate.now(ZoneId.of("Asia/Kolkata"))));
         return new ConversationService(clinics, booking, sessions, fakeMessageLog(),
-                mock(BookingService.class), notifier, TestJson.support());
+                mock(BookingService.class), notifier,
+                mock(com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository.class),
+                TestJson.support());
     }
 
     // ------------------------------------------------------------ H2-grammar fakes

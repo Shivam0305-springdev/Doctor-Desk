@@ -97,6 +97,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 | Staff takeover, reply and return-to-bot (handoff queue API) | Implemented in code (issue #26); staff-reply template approval pending for replies outside the 24-hour window |
 | Daily slot-window generator | Implemented (issue #32: schedule templates + holidays, hourly sweep + startup backfill) |
 | Clinic portal doctor schedule & slot API | Implemented (issue #35: doctor CRUD, weekly schedule with consultMins capacity derivation, impact preview, slot capacity/close overrides; see `docs/PORTAL_SCHEDULE.md`) |
+| Clinic portal patient directory & clinic settings API | Implemented (issue #38: patient search/history, staff edits, duplicate merge, clinic profile/FAQ with ETag-versioned AI context, STOP opt-out honoured in all outbound flows, DPDP-audited CSV export; see `docs/PORTAL_PATIENTS_CLINIC.md`) |
 | Reminder scheduler | Planned |
 | Google Sheet → DB doctor sync | Planned |
 | Multi-tenant and onboarding | Post-pilot |

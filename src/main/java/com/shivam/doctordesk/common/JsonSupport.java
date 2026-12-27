@@ -2,6 +2,7 @@ package com.shivam.doctordesk.common;
 
 import org.springframework.stereotype.Component;
 // Spring Boot 4 (Jackson 3):
+import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 // For Spring Boot 3 (Jackson 2), replace the import above with:
@@ -28,6 +29,15 @@ public class JsonSupport {
     }
 
     public <T> T fromJson(String json, Class<T> type) {
+        try {
+            return mapper.readValue(json, type);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("JSON parse failed", e);
+        }
+    }
+
+    /** Parses stored JSON into a generic type (e.g. clinic services/FAQ, issue #38). */
+    public <T> T fromJson(String json, TypeReference<T> type) {
         try {
             return mapper.readValue(json, type);
         } catch (Exception e) {

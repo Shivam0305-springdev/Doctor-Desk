@@ -1,6 +1,7 @@
 package com.shivam.doctordesk.conversation;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
@@ -31,6 +32,8 @@ import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Doctor;
 import com.shivam.doctordesk.infrastructure.persistence.MessageLogRepository;
+import com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository;
+import com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository.AuditEventType;
 import com.shivam.doctordesk.infrastructure.persistence.SessionRepository;
 import com.shivam.doctordesk.infrastructure.persistence.SessionRepository.ChatSession;
 import com.shivam.doctordesk.whatsapp.outbound.OutMsg;
@@ -79,6 +82,14 @@ public class ConversationService {
     private static final Set<String> MENU_WORDS =
             Set.of("menu", "hi", "hii", "hello", "hey", "hlo", "start", "namaste");
 
+    /** Exact opt-out keywords (issue #38): honoured in every state, incl. handoff. */
+    private static final Set<String> OPT_OUT_WORDS =
+            Set.of("stop", "unsubscribe", "opt out", "optout", "opt-out");
+
+    /** Exact opt-in keywords; "start" doubles as a menu word when not opted out. */
+    private static final Set<String> OPT_IN_WORDS =
+            Set.of("start", "subscribe", "opt in", "optin", "opt-in");
+
     private static final List<String> EMERGENCY_WORDS = List.of(
             "chest pain", "heart attack", "emergency", "accident", "bleeding", "unconscious",
             "cannot breathe", "can't breathe", "saans nahi", "seene me dard", "seene mein dard", "behosh");
@@ -108,17 +119,20 @@ public class ConversationService {
     private final MessageLogRepository messageLog;
     private final BookingService bookingService;
     private final HandoffNotifier handoff;
+    private final PortalDirectoryRepository directory;
     private final JsonSupport json;
 
     public ConversationService(ClinicRepository clinics, BookingRepository booking, SessionRepository sessions,
                                MessageLogRepository messageLog, BookingService bookingService,
-                               HandoffNotifier handoff, JsonSupport json) {
+                               HandoffNotifier handoff, PortalDirectoryRepository directory,
+                               JsonSupport json) {
         this.clinics = clinics;
         this.booking = booking;
         this.sessions = sessions;
         this.messageLog = messageLog;
         this.bookingService = bookingService;
         this.handoff = handoff;
+        this.directory = directory;
         this.json = json;
     }
 
@@ -173,6 +187,20 @@ public class ConversationService {
         return step.out();
     }
 
+    /** Persists a STOP/START opt-out change plus its DPDP audit rows. */
+    private void recordOptOut(Clinic clinic, String phone, boolean optedOut) {
+        List<UUID> patientIds = directory.setOptedOutByPhone(
+                clinic.id(), phone, optedOut, "STOP", Instant.now());
+        if (patientIds == null) {
+            return;
+        }
+        for (UUID patientId : patientIds) {
+            directory.recordAudit(clinic.id(), null, null, "PATIENT",
+                    AuditEventType.PATIENT_OPT_OUT_CHANGED, patientId,
+                    "optedOut=" + optedOut + " source=STOP");
+        }
+    }
+
     // ------------------------------------------------------------------ routing
 
     private Step decide(Clinic clinic, Patient patient, State state, SessionContext ctx, InboundMessage in) {
@@ -180,6 +208,24 @@ public class ConversationService {
         String text = in.kind() == Kind.TEXT ? norm(in.text()) : "";
         String id = (in.kind() == Kind.REPLY && in.replyId() != null) ? in.replyId() : "";
 
+        if (OPT_OUT_WORDS.contains(text)) {
+            // STOP (issue #38): record the opt-out for every stored phone
+            // variant, audit it, and confirm once. From here the
+            // OutboundMessenger gate blocks reminders, notifications,
+            // staff replies and bot replies until the patient sends START.
+            // Works during HUMAN_HANDOFF too: leaving handoff is handled
+            // by handle() when the step state changes.
+            recordOptOut(clinic, in.fromPhone(), true);
+            return Step.of(State.IDLE, SessionContext.empty(), Replies.optedOut(clinic));
+        }
+        if (OPT_IN_WORDS.contains(text)) {
+            if (directory.isOptedOut(clinic.id(), in.fromPhone())) {
+                recordOptOut(clinic, in.fromPhone(), false);
+                Step menu = toMenu(clinic, patient);
+                return menu.withPrefix(Replies.optedIn(clinic));
+            }
+            return toMenu(clinic, patient);
+        }
         if (isEmergency(text)) {
             // Emergency keywords alert staff immediately (issue #25) but keep
             // the conversation state: the patient is told to call emergency

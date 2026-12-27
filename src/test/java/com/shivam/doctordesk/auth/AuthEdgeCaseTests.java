@@ -118,7 +118,7 @@ class AuthEdgeCaseTests {
                 null, "+919876543210", "$2a$hash", ClinicRole.ADMIN, null, true,
                 null, 0, null, java.time.Instant.now(), java.time.Instant.now());
         delivery.deliver(user, "raw-code", UUID.randomUUID());
-        verify(outbound).send(any(), eq("+919876543210"), any(),
+        verify(outbound).sendToStaff(any(), eq("+919876543210"), any(),
                 org.mockito.ArgumentMatchers.argThat(msg ->
                         msg.content().toString().contains("reset code: raw-code")));
     }

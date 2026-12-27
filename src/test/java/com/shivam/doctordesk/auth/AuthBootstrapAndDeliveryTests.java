@@ -87,7 +87,7 @@ class AuthBootstrapAndDeliveryTests {
         delivery.deliver(user("admin@clinic.example", "+919876543210"), "raw-token", tokenId);
 
         ArgumentCaptor<OutMsg> msg = ArgumentCaptor.forClass(OutMsg.class);
-        verify(outbound).send(eq(clinic), eq("+919876543210"),
+        verify(outbound).sendToStaff(eq(clinic), eq("+919876543210"),
                 eq("password-reset:" + tokenId), msg.capture());
         assertThat(msg.getValue().content().toString())
                 .contains("https://doctor-desk-pi.vercel.app/reset-password?token=raw-token");
@@ -102,7 +102,7 @@ class AuthBootstrapAndDeliveryTests {
         delivery.deliver(user("admin@clinic.example", null), "raw-token", UUID.randomUUID());
         when(clinics.findActiveById(CLINIC)).thenReturn(Optional.empty());
         delivery.deliver(user(null, "+919876543210"), "raw-token", UUID.randomUUID());
-        verify(outbound, never()).send(any(), any(), any(), any());
+        verify(outbound, never()).sendToStaff(any(), any(), any(), any());
     }
 
     @Test

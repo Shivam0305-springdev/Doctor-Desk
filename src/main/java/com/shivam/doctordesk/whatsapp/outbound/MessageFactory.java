@@ -28,6 +28,17 @@ public final class MessageFactory {
                 null);
     }
 
+    /**
+     * Text that still goes out to an opted-out patient (issue #38): only
+     * the STOP confirmation and the emergency safety reply. Never use
+     * this for reminders, notifications or staff replies.
+     */
+    public static OutMsg textExemptFromOptOut(String body) {
+        return new OutMsg("TEXT",
+                Map.of("type", "text", "text", Map.of("preview_url", false, "body", cut(body, 4096))),
+                null, true);
+    }
+
     public static OutMsg buttons(String body, List<Btn> buttons) {
         return buttons(body, buttons, null);
     }
