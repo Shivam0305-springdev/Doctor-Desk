@@ -31,6 +31,7 @@ import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
 import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository;
 import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository.Entry;
 import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository.FollowUp;
 import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxRepository.FollowUpReason;
@@ -133,7 +134,7 @@ class NotificationReminderTests {
                 () -> new DataSourceTransactionManager(dataSource));
         context.registerBean(UnavailabilityService.class, () -> new UnavailabilityService(
                 new DoctorUnavailabilityRepository(jdbc), clinics,
-                new UnavailabilityNotificationService(outbox, clock)));
+                new UnavailabilityNotificationService(outbox, clock), new UnavailabilityAuditRepository(jdbc)));
         context.refresh();
         return context.getBean(UnavailabilityService.class);
     }
@@ -509,6 +510,7 @@ class NotificationReminderTests {
                     unavailable_date DATE NOT NULL, from_time TIME, to_time TIME,
                     kind VARCHAR(20) NOT NULL DEFAULT 'BREAK', reason_internal VARCHAR(500),
                     status VARCHAR(20) NOT NULL DEFAULT 'DRAFT', created_by VARCHAR(100),
+                    confirmed_by VARCHAR(100), confirmed_at TIMESTAMP WITH TIME ZONE,
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     CONSTRAINT chk_unavailability_status
@@ -563,6 +565,19 @@ class NotificationReminderTests {
                         CHECK (status IN ('QUEUED', 'SENDING', 'SENT', 'FAILED', 'SKIPPED')),
                     CONSTRAINT chk_notification_outbox_attempts CHECK (attempts >= 0))
                 """).update();
+        // Mirrors migration V9 (issue #24).
+        jdbc.sql("""
+                CREATE TABLE t_unavailability_audit_event (
+                    id UUID PRIMARY KEY, seq BIGINT GENERATED ALWAYS AS IDENTITY,
+                    clinic_id UUID NOT NULL, unavailability_id UUID NOT NULL,
+                    event_type VARCHAR(40) NOT NULL, actor VARCHAR(100), appointment_id UUID,
+                    affected_count INT,
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    CONSTRAINT chk_unavailability_audit_event_type CHECK (event_type IN (
+                        'CREATED', 'PREVIEWED', 'CONFIRMED', 'NOTIFICATIONS_ENQUEUED',
+                        'PATIENT_RESCHEDULED', 'PATIENT_CANCELLED')))
+                """).update();
+
     }
 
     private void seedClinicAndDoctor() {

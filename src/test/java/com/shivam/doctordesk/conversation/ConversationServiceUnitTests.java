@@ -311,7 +311,7 @@ class ConversationServiceUnitTests {
             // swallowed by the handoff silence.
             givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(1));
             UUID appointmentId = UUID.randomUUID();
-            when(booking.cancel(CLINIC.id(), PATIENT_ID, appointmentId)).thenReturn(true);
+            when(bookingService.cancel(CLINIC.id(), PATIENT_ID, appointmentId)).thenReturn(true);
 
             List<OutMsg> out = service.handle(CLINIC, reply("cancelyes_" + appointmentId));
 
@@ -319,7 +319,7 @@ class ConversationServiceUnitTests {
             assertThat(body(out.get(0))).contains("cancelled");
             assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
             assertThat(savedState()).isEqualTo(State.IDLE);
-            verify(booking).cancel(CLINIC.id(), PATIENT_ID, appointmentId);
+            verify(bookingService).cancel(CLINIC.id(), PATIENT_ID, appointmentId);
             verifyNoInteractions(handoff);
         }
 
@@ -327,7 +327,7 @@ class ConversationServiceUnitTests {
         void staleCancelDuringHandoffGetsClearReplyInsteadOfSilence() {
             givenSession(State.HUMAN_HANDOFF, SessionContext.empty(), Duration.ofHours(1));
             UUID appointmentId = UUID.randomUUID();
-            when(booking.cancel(CLINIC.id(), PATIENT_ID, appointmentId)).thenReturn(false);
+            when(bookingService.cancel(CLINIC.id(), PATIENT_ID, appointmentId)).thenReturn(false);
 
             List<OutMsg> out = service.handle(CLINIC, reply("cancelyes_" + appointmentId));
 
@@ -1202,7 +1202,7 @@ class ConversationServiceUnitTests {
 
         @Test
         void cancellingAppointment() {
-            when(booking.cancel(CLINIC.id(), PATIENT_ID, appt.id())).thenReturn(true);
+            when(bookingService.cancel(CLINIC.id(), PATIENT_ID, appt.id())).thenReturn(true);
 
             List<OutMsg> out = service.handle(CLINIC, reply("cancelyes_" + appt.id()));
 
@@ -1213,12 +1213,12 @@ class ConversationServiceUnitTests {
 
         @Test
         void cancellingAlreadyInactiveAppointment() {
-            when(booking.cancel(any(), any(), any())).thenReturn(false);
+            when(bookingService.cancel(any(), any(), any())).thenReturn(false);
 
             List<OutMsg> out = service.handle(CLINIC, reply("cancelyes_not-a-uuid"));
 
             assertThat(body(out.get(0))).contains("no longer active");
-            verify(booking, never()).cancel(any(), any(), any());
+            verify(bookingService, never()).cancel(any(), any(), any());
         }
 
         @Test
@@ -1226,7 +1226,7 @@ class ConversationServiceUnitTests {
             // First tap cancels; the duplicate delivery finds nothing
             // cancellable and is answered as stale (seat guard is covered
             // against the database in BookingRepositoryCancelTests).
-            when(booking.cancel(CLINIC.id(), PATIENT_ID, appt.id())).thenReturn(true, false);
+            when(bookingService.cancel(CLINIC.id(), PATIENT_ID, appt.id())).thenReturn(true, false);
 
             List<OutMsg> first = service.handle(CLINIC, reply("cancelyes_" + appt.id()));
             List<OutMsg> duplicate = service.handle(CLINIC, reply("cancelyes_" + appt.id()));

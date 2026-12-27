@@ -327,7 +327,9 @@ public class BookingStepDefinitions {
     private final CountingHandoffNotifier handoff = new CountingHandoffNotifier();
     private final JsonSupport json = TestJson.support();
     private final ConversationService service = new ConversationService(
-            clinics, booking, sessions, messageLog, new BookingService(booking), handoff, json);
+            clinics, booking, sessions, messageLog, new BookingService(booking, new com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository(null) {
+                @Override public int recordPatientResponse(UUID c, UUID a, EventType t) { return 0; }
+            }), handoff, json);
 
     private Clinic clinic;
     private String patientPhone = "+919999999999";

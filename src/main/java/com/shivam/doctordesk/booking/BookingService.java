@@ -13,6 +13,8 @@ import com.shivam.doctordesk.common.Fmt;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.SlotWindow;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.Taken;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.EventType;
 
 @Service
 public class BookingService {
@@ -49,9 +51,26 @@ public class BookingService {
     }
 
     private final BookingRepository booking;
+    private final UnavailabilityAuditRepository audit;
 
-    public BookingService(BookingRepository booking) {
+    public BookingService(BookingRepository booking, UnavailabilityAuditRepository audit) {
         this.booking = booking;
+        this.audit = audit;
+    }
+
+    /**
+     * Patient-initiated cancellation. When the appointment was notified
+     * under a doctor unavailability, the response is audited against that
+     * record (issue #24); a plain booking records nothing. Duplicate or
+     * stale taps return false and audit nothing.
+     */
+    @Transactional
+    public boolean cancel(UUID clinicId, UUID patientId, UUID appointmentId) {
+        boolean cancelled = booking.cancel(clinicId, patientId, appointmentId);
+        if (cancelled) {
+            audit.recordPatientResponse(clinicId, appointmentId, EventType.PATIENT_CANCELLED);
+        }
+        return cancelled;
     }
 
     @Transactional
@@ -123,6 +142,8 @@ public class BookingService {
         }
 
         Booked booked = insertBooked(clinicId, patientId, doctorId, windowId, doctorName, taken.get());
+        // Patient response audit (issue #24), same transaction as the move.
+        audit.recordPatientResponse(clinicId, originalAppointmentId, EventType.PATIENT_RESCHEDULED);
         return new Rescheduled(booked);
     }
 

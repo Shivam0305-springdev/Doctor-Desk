@@ -86,7 +86,7 @@ class BookingServiceRescheduleTests {
         context.registerBean(PlatformTransactionManager.class,
                 () -> new DataSourceTransactionManager(dataSource));
         context.registerBean(BookingRepository.class, () -> repository);
-        context.registerBean(BookingService.class, () -> new BookingService(repository));
+        context.registerBean(BookingService.class, () -> new BookingService(repository, new com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository(jdbc)));
         context.refresh();
         return context.getBean(BookingService.class);
     }
@@ -294,6 +294,21 @@ class BookingServiceRescheduleTests {
                     CONSTRAINT chk_appointment_status
                         CHECK (status IN ('BOOKED_EXPECTED', 'OVERFLOW_REVIEW', 'CONFIRMED',
                                           'RESCHEDULE_REQUIRED', 'CANCELLED', 'COMPLETED', 'NO_SHOW')))
+                """).update();
+        // Mirrors V7/V8 outbox link + V9 audit (issue #24): reschedule audits
+        // the patient response against any notifying unavailability.
+        jdbc.sql("""
+                CREATE TABLE t_notification_outbox (
+                    id UUID PRIMARY KEY, clinic_id UUID NOT NULL,
+                    unavailability_id UUID NOT NULL, appointment_id UUID NOT NULL)
+                """).update();
+        jdbc.sql("""
+                CREATE TABLE t_unavailability_audit_event (
+                    id UUID PRIMARY KEY, seq BIGINT GENERATED ALWAYS AS IDENTITY,
+                    clinic_id UUID NOT NULL, unavailability_id UUID NOT NULL,
+                    event_type VARCHAR(40) NOT NULL, actor VARCHAR(100), appointment_id UUID,
+                    affected_count INT,
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW())
                 """).update();
     }
 

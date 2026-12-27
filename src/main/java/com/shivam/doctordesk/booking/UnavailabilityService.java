@@ -16,6 +16,8 @@ import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepo
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.DoctorUnavailability;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Status;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.EventType;
 
 /**
  * Atomic doctor-unavailability preview (issue #20, parent feature #13).
@@ -126,12 +128,15 @@ public class UnavailabilityService {
     private final DoctorUnavailabilityRepository unavailability;
     private final ClinicRepository clinics;
     private final UnavailabilityNotificationService notifications;
+    private final UnavailabilityAuditRepository audit;
 
     public UnavailabilityService(DoctorUnavailabilityRepository unavailability, ClinicRepository clinics,
-                                 UnavailabilityNotificationService notifications) {
+                                 UnavailabilityNotificationService notifications,
+                                 UnavailabilityAuditRepository audit) {
         this.unavailability = unavailability;
         this.clinics = clinics;
         this.notifications = notifications;
+        this.audit = audit;
     }
 
     /**
@@ -158,7 +163,12 @@ public class UnavailabilityService {
         }
         DoctorUnavailability record = unavailability.insert(clinicId, doctorId, unavailableDate,
                 fromTime, toTime, kind, reasonInternal, createdBy);
-        return applyImpact(record);
+        Preview preview = applyImpact(record);
+        // Audit (issue #24) in the same transaction; counts and actor only,
+        // never the internal reason.
+        audit.record(clinicId, record.id(), EventType.CREATED, createdBy, null,
+                preview.affectedAppointmentCount());
+        return preview;
     }
 
     /**
@@ -174,6 +184,12 @@ public class UnavailabilityService {
      */
     @Transactional
     public Preview applyPreview(UUID clinicId, UUID unavailabilityId) {
+        return applyPreview(clinicId, unavailabilityId, null);
+    }
+
+    /** As {@link #applyPreview(UUID, UUID)}, recording {@code actor} in the audit trail. */
+    @Transactional
+    public Preview applyPreview(UUID clinicId, UUID unavailabilityId, String actor) {
         Objects.requireNonNull(clinicId, "clinicId");
         Objects.requireNonNull(unavailabilityId, "unavailabilityId");
         DoctorUnavailability record = unavailability.findByIdForUpdate(clinicId, unavailabilityId)
@@ -184,7 +200,10 @@ public class UnavailabilityService {
                     "unavailability " + unavailabilityId + " is " + record.status()
                             + "; only a DRAFT unavailability can be previewed");
         }
-        return applyImpact(record);
+        Preview preview = applyImpact(record);
+        audit.record(clinicId, unavailabilityId, EventType.PREVIEWED, actor, null,
+                preview.affectedAppointmentCount());
+        return preview;
     }
 
     /**
@@ -215,6 +234,12 @@ public class UnavailabilityService {
      */
     @Transactional
     public Confirmation confirm(UUID clinicId, UUID unavailabilityId) {
+        return confirm(clinicId, unavailabilityId, null);
+    }
+
+    /** As {@link #confirm(UUID, UUID)}, recording who confirmed in the audit trail. */
+    @Transactional
+    public Confirmation confirm(UUID clinicId, UUID unavailabilityId, String actor) {
         Objects.requireNonNull(clinicId, "clinicId");
         Objects.requireNonNull(unavailabilityId, "unavailabilityId");
         DoctorUnavailability record = unavailability.findByIdForUpdate(clinicId, unavailabilityId)
@@ -231,6 +256,8 @@ public class UnavailabilityService {
                 // and mark notified now, so the retry heals instead of
                 // stranding patients without a notice.
                 EnqueueResult enqueued = notifications.enqueueFor(record);
+                audit.record(clinicId, unavailabilityId, EventType.NOTIFICATIONS_ENQUEUED,
+                        actor, null, enqueued.newlyEnqueued());
                 DoctorUnavailability notified = transition(clinicId, unavailabilityId,
                         Status.CONFIRMED, Status.NOTIFIED);
                 yield new Confirmation(notified,
@@ -241,7 +268,12 @@ public class UnavailabilityService {
                 Preview preview = applyImpact(record);
                 DoctorUnavailability confirmed = transition(clinicId, unavailabilityId,
                         Status.DRAFT, Status.CONFIRMED);
+                audit.markConfirmed(clinicId, unavailabilityId, actor);
+                audit.record(clinicId, unavailabilityId, EventType.CONFIRMED, actor, null,
+                        preview.affectedAppointmentCount());
                 EnqueueResult enqueued = notifications.enqueueFor(confirmed);
+                audit.record(clinicId, unavailabilityId, EventType.NOTIFICATIONS_ENQUEUED,
+                        actor, null, enqueued.newlyEnqueued());
                 DoctorUnavailability notified = transition(clinicId, unavailabilityId,
                         Status.CONFIRMED, Status.NOTIFIED);
                 yield new Confirmation(notified, preview.affectedAppointmentIds(), false,
