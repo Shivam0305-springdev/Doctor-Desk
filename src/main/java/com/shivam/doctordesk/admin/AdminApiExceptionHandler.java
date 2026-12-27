@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
+import com.shivam.doctordesk.auth.AuthException;
 import com.shivam.doctordesk.booking.ClinicHolidayNotFoundException;
 import com.shivam.doctordesk.booking.DoctorNotInClinicException;
 import com.shivam.doctordesk.booking.ScheduleTemplateNotFoundException;
@@ -43,6 +44,12 @@ public class AdminApiExceptionHandler {
             HandoffNotFoundException.class, HandoffSessionNotFoundException.class})
     ProblemDetail notFound(IllegalArgumentException ex, HttpServletRequest request) {
         return problem(HttpStatus.NOT_FOUND, ex.getMessage(), request);
+    }
+
+    /** Clinic-auth failures from the user-seed endpoint (issue #33). */
+    @ExceptionHandler(AuthException.class)
+    ProblemDetail auth(AuthException ex, HttpServletRequest request) {
+        return problem(ex.status(), ex.getMessage(), request);
     }
 
     @ExceptionHandler(IllegalStateException.class)

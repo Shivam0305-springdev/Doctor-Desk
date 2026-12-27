@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.shivam.doctordesk.auth.ClinicPrincipal;
 import com.shivam.doctordesk.booking.UnavailabilityService;
 import com.shivam.doctordesk.booking.UnavailabilityService.Confirmation;
 import com.shivam.doctordesk.booking.UnavailabilityService.Preview;
@@ -289,7 +290,8 @@ public class AdminUnavailabilityController {
                         "clinic " + clinicId + " not found or not active"));
     }
 
-    private static String actorOrDefault(String actor) {
+    private static String actorOrDefault(String headerActor) {
+        String actor = ClinicPrincipal.actorOr(headerActor);
         if (actor == null || actor.isBlank()) {
             return DEFAULT_ACTOR;
         }

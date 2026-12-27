@@ -8,6 +8,7 @@ import java.util.Optional;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -62,6 +63,9 @@ public class NotificationDispatcher {
     private final Clock clock;
     private final Sleeper sleeper;
 
+    // @Autowired is required: the package-private test constructor below
+    // otherwise leaves Spring looking for a default constructor.
+    @Autowired
     public NotificationDispatcher(NotificationOutboxRepository outbox, ClinicRepository clinics,
                                   DoctorUnavailableTemplate template,
                                   NotificationDispatchProperties properties, Clock clock) {
