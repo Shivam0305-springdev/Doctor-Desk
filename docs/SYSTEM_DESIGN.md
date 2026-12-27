@@ -79,6 +79,13 @@ BOOKED_EXPECTED`, plus `HUMAN_HANDOFF`.
   cancel (`cancelyes_<id>`), emergency keywords → "call emergency services" reply.
 - Unrecognised free text / unsupported media → HUMAN_HANDOFF; bot stays silent
   until "menu" or 12-hour handoff timeout. Booking flow resets after 30 min idle.
+- Handoff entry (and emergency keywords) opens exactly one episode
+  (`t_handoff_episodes`, V12) and alerts configured staff number(s) via
+  `t_handoff_notifications` + the idempotent outbound path (free-form text
+  inside the staff 24h window, approved Utility template outside it);
+  unacknowledged episodes escalate after the per-clinic delay (default
+  15 min), acknowledgement/closing stops escalation, failures are
+  recorded and visible via the admin handoff API (issue #25).
 - Stale/invalid button taps re-prompt the current step (ids, not titles, drive logic).
 - WhatsApp limits respected: ≤10 list rows, ≤3 buttons, ≤20-char button titles.
 

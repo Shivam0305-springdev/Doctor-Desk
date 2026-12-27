@@ -93,6 +93,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 | Doctors, slots, and appointments schema | Implemented |
 | Booking, cancellation, and atomic seat locking | Implemented |
 | Session timeout and receptionist handoff | Implemented |
+| Receptionist handoff notification (staff WhatsApp alert + escalation) | Implemented in code (issue #25); Meta template approval + staff-contact config pending (see `docs/WHATSAPP_TEMPLATES.md`) |
 | Daily slot-window generator | Implemented (issue #32: schedule templates + holidays, hourly sweep + startup backfill) |
 | Reminder scheduler | Planned |
 | Google Sheet → DB doctor sync | Planned |
@@ -342,6 +343,54 @@ completed, no-show, another patient's appointment) change nothing and get a
 clear "can no longer be rescheduled" reply with the main menu.
 
 
+### Receptionist handoff notification (issue #25)
+
+Entering `HUMAN_HANDOFF` — unrecognised free text, unsupported media, or
+the reception command — and emergency keywords now alert the clinic's
+staff WhatsApp number(s) in real time instead of only logging. Exactly
+one handoff episode is opened per entry (`t_handoff_episodes`, migration
+V12): repeat patient messages during handoff stay silent and never
+re-notify, and leaving handoff (menu, cancel/reschedule tap, 12-hour
+timeout) closes the episode. The alert carries clinic, patient name and
+full phone (full only in the staff message; logs mask both numbers),
+reason, last message summary, clinic-local timestamp, and any active
+appointment. A staff number inside Meta's 24-hour customer-service
+window gets free-form text; outside it (the normal case) the approved
+Utility template `handoff_receptionist_alert_v1` is used — it must be
+created and **approved in Meta** before alerts can land, see
+[`docs/WHATSAPP_TEMPLATES.md`](docs/WHATSAPP_TEMPLATES.md). Sends go
+through the same idempotent outbound path as patient messages, dispatch
+immediately after the conversation transaction commits (a send failure
+never breaks the patient flow), retry with backoff, and record terminal
+failures — including a clinic with no staff contact configured
+(`NO_STAFF_CONTACT`) — on the notification row instead of failing
+silently. Unacknowledged episodes re-notify (escalate) after the clinic's
+configured delay, pilot default 15 minutes, until staff acknowledge.
+
+Staff contacts, the escalation delay, and episodes are managed through
+the admin API (same `X-Admin-Api-Key` header):
+
+```bash
+# Configure the staff number(s) that receive handoff alerts
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/handoff-contacts" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"label":"Reception desk","phone":"+9198XXXXXXXX"}'
+curl "localhost:8080/api/admin/clinics/<clinicId>/handoff-contacts?activeOnly=true" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+# DELETE .../handoff-contacts/<contactId> deactivates a number
+
+# Per-clinic escalation delay (default 15 minutes)
+curl -X PUT "localhost:8080/api/admin/clinics/<clinicId>/handoff-settings" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"escalationMinutes":15}'
+
+# Open episodes with per-alert delivery status; acknowledge stops escalation
+curl "localhost:8080/api/admin/clinics/<clinicId>/handoff-episodes?status=OPEN" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/handoff-episodes/<episodeId>/acknowledge" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "X-Admin-Actor: reception-1"
+```
+
 ### Admin API: doctor schedule templates, holidays, and slot generation (issue #32)
 
 Bookable windows are generated automatically from recurring schedule
@@ -505,7 +554,7 @@ A deterministic **state machine** (`conversation.ConversationService`) drives bo
 | any | | "reception" or **anything outside the template flow** | `HUMAN_HANDOFF` |
 
 Rules:
-- Unrecognised free text and unsupported media (image, voice, location, …) are handed to a human (`HUMAN_HANDOFF`). The bot stays silent until the patient types "menu" or the 12-hour handoff timeout expires.
+- Unrecognised free text and unsupported media (image, voice, location, …) are handed to a human (`HUMAN_HANDOFF`) and alert the clinic's staff number(s) exactly once per episode (issue #25; unacknowledged episodes escalate after the clinic's delay, default 15 min). The bot stays silent until the patient types "menu" or the 12-hour handoff timeout expires. Emergency keywords also alert staff immediately while keeping the conversation state.
 - **Exception, date step:** typed text is read as a date (day first; a missing year means the next occurrence). Unreadable text or a date outside today + 6 days re-prompts with the date list instead of handing off. Media and "reception" still hand off.
 - Stale or invalid button taps re-prompt the current step.
 - Booking steps reset after 30 minutes of inactivity.

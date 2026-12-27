@@ -38,7 +38,8 @@ public class AdminApiExceptionHandler {
 
     @ExceptionHandler({ClinicNotFoundException.class, DoctorNotInClinicException.class,
             UnavailabilityNotFoundException.class, ScheduleTemplateNotFoundException.class,
-            ClinicHolidayNotFoundException.class})
+            ClinicHolidayNotFoundException.class,
+            HandoffNotFoundException.class})
     ProblemDetail notFound(IllegalArgumentException ex, HttpServletRequest request) {
         return problem(HttpStatus.NOT_FOUND, ex.getMessage(), request);
     }

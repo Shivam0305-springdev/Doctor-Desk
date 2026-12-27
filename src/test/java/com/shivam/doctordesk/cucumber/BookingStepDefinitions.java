@@ -317,10 +317,28 @@ public class BookingStepDefinitions {
 
     static final class CountingHandoffNotifier extends HandoffNotifier {
         int requests;
+        int episodesEnded;
+
+        CountingHandoffNotifier() {
+            // Issue #25: no DB/executor in cucumber; every method the flow
+            // calls is overridden below, like the other fakes.
+            super(null, null, java.time.Clock.systemUTC(), Runnable::run);
+        }
 
         @Override
-        public void requested(Clinic clinic, String patientPhone) {
+        public Optional<UUID> requested(HandoffRequest request) {
             requests++;
+            return Optional.of(UUID.randomUUID());
+        }
+
+        @Override
+        public void episodeEnded(Clinic clinic, String patientPhone, String closeReason) {
+            episodesEnded++;
+        }
+
+        @Override
+        public void patientMessagedDuringHandoff(Clinic clinic, String patientPhone) {
+            // Repeat messages during handoff never re-notify (issue #25).
         }
     }
 

@@ -37,6 +37,12 @@ whatsapp:
     doctor-unavailable:
       name: ${WA_TEMPLATE_DOCTOR_UNAVAILABLE_NAME:doctor_unavailable_reschedule_v1}
       language: ${WA_TEMPLATE_DOCTOR_UNAVAILABLE_LANGUAGE:en}
+    # Receptionist handoff alert (issue #25), used when the staff number is
+    # outside the 24-hour customer-service window; must be approved in Meta
+    # before sends can succeed (docs/WHATSAPP_TEMPLATES.md).
+    handoff-alert:
+      name: ${WA_TEMPLATE_HANDOFF_ALERT_NAME:handoff_receptionist_alert_v1}
+      language: ${WA_TEMPLATE_HANDOFF_ALERT_LANGUAGE:en}
 
 # Pilot admin API (issue #14). No default: when ADMIN_API_KEY is unset the
 # admin endpoints fail closed and reject every request.
@@ -71,6 +77,23 @@ notifications:
     delay-seconds: ${NOTIFICATION_REMINDER_DELAY_SECONDS:10800}
     poll-interval-ms: ${NOTIFICATION_REMINDER_POLL_INTERVAL_MS:60000}
     batch-size: ${NOTIFICATION_REMINDER_BATCH_SIZE:100}
+
+  # Receptionist handoff alerts (issue #25). The initial alert dispatches
+  # immediately after the handoff transaction commits; this poll is the
+  # backstop for retries and escalations. The escalation delay itself is
+  # per-clinic config (t_clinic_master.handoff_escalation_minutes, default
+  # 15, set via PUT /api/admin/clinics/<clinicId>/handoff-settings), and
+  # staff numbers are per-clinic rows managed via .../handoff-contacts.
+  # Set NOTIFICATION_HANDOFF_ENABLED=false to pause the poll (alerts stay
+  # queued; the after-commit dispatch still runs).
+  handoff:
+    enabled: ${NOTIFICATION_HANDOFF_ENABLED:true}
+    poll-interval-ms: ${NOTIFICATION_HANDOFF_POLL_INTERVAL_MS:30000}
+    batch-size: ${NOTIFICATION_HANDOFF_BATCH_SIZE:20}
+    max-attempts: ${NOTIFICATION_HANDOFF_MAX_ATTEMPTS:5}
+    retry-base-delay-seconds: ${NOTIFICATION_HANDOFF_RETRY_BASE_DELAY_SECONDS:60}
+    retry-max-delay-seconds: ${NOTIFICATION_HANDOFF_RETRY_MAX_DELAY_SECONDS:900}
+    stale-claim-seconds: ${NOTIFICATION_HANDOFF_STALE_CLAIM_SECONDS:300}
 
 # Automatic slot-window generation from doctor schedule templates (issue #32).
 # An hourly idempotent sweep (plus a startup backfill) generates bookable

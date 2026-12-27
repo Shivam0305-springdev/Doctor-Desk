@@ -91,6 +91,6 @@ curl -i "http://localhost:8080/webhook?hub.mode=subscribe&hub.verify_token=$WA_V
 - The atomic booking update prevents two patients from taking the final seat.
 - A session is locked while a patient message is processed.
 - Sending occurs after the database transaction commits.
-- The receptionist handoff is currently logged and does not yet create a dashboard or external alert.
+- Receptionist handoff alerts the clinic's configured staff WhatsApp number(s) (issue #25): configure them via `POST /api/admin/clinics/<clinicId>/handoff-contacts` and get the `handoff_receptionist_alert_v1` Utility template approved in Meta (see `docs/WHATSAPP_TEMPLATES.md`), otherwise alerts outside the staff number's 24-hour window fail visibly on the admin handoff-episodes list. There is no dashboard yet; staff acknowledge episodes via the admin API to stop escalation.
 - Unrecognised free text and unsupported media are handed off to a human; stale button taps re-prompt.
 - Store phone numbers and webhook payloads according to applicable retention and privacy requirements.
