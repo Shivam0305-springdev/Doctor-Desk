@@ -77,7 +77,7 @@ class BookingServiceUnitTests {
         when(repo.takeSeat(CLINIC, DOCTOR, WINDOW)).thenReturn(Optional.empty());
 
         assertThat(service.book(CLINIC, PATIENT, DOCTOR, WINDOW, "Dr A")).isInstanceOf(BookingService.Full.class);
-        verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString());
+        verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString(), any());
     }
 
     @Test
@@ -88,7 +88,8 @@ class BookingServiceUnitTests {
         when(repo.takeSeat(CLINIC, DOCTOR, WINDOW))
                 .thenReturn(Optional.of(new Taken(3, 6, DATE, LocalTime.of(10, 0), LocalTime.of(11, 0))));
         String expectedNote = "Expected ~10:20 AM (subject to queue)";
-        when(repo.insertAppointment(CLINIC, DOCTOR, PATIENT, WINDOW, 3, expectedNote)).thenReturn(appointmentId);
+        when(repo.insertAppointment(CLINIC, DOCTOR, PATIENT, WINDOW, 3, expectedNote,
+                AppointmentSource.WHATSAPP)).thenReturn(appointmentId);
 
         BookingService.Result result = service.book(CLINIC, PATIENT, DOCTOR, WINDOW, "Dr A");
 
@@ -101,7 +102,8 @@ class BookingServiceUnitTests {
         when(repo.findWindow(CLINIC, WINDOW)).thenReturn(Optional.of(window(DOCTOR)));
         when(repo.takeSeat(CLINIC, DOCTOR, WINDOW))
                 .thenReturn(Optional.of(new Taken(1, 0, DATE, LocalTime.of(9, 0), LocalTime.of(10, 0))));
-        when(repo.insertAppointment(any(), any(), any(), any(), anyInt(), anyString())).thenReturn(UUID.randomUUID());
+        when(repo.insertAppointment(any(), any(), any(), any(), anyInt(), anyString(), any()))
+                .thenReturn(UUID.randomUUID());
 
         BookingService.Booked booked = (BookingService.Booked) service.book(CLINIC, PATIENT, DOCTOR, WINDOW, "Dr A");
 
@@ -132,7 +134,7 @@ class BookingServiceUnitTests {
             assertThat(reschedule()).isInstanceOf(BookingService.Stale.class);
             verify(repo, never()).takeSeat(any(), any(), any());
             verify(repo, never()).cancelRescheduleRequired(any(), any(), any(), any());
-            verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString());
+            verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString(), any());
         }
 
         @Test
@@ -143,7 +145,7 @@ class BookingServiceUnitTests {
             assertThat(reschedule()).isInstanceOf(BookingService.Full.class);
             verify(repo, never()).takeSeat(any(), any(), any());
             verify(repo, never()).cancelRescheduleRequired(any(), any(), any(), any());
-            verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString());
+            verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString(), any());
         }
 
         @Test
@@ -174,7 +176,7 @@ class BookingServiceUnitTests {
 
             assertThat(reschedule()).isInstanceOf(BookingService.Full.class);
             verify(repo, never()).cancelRescheduleRequired(any(), any(), any(), any());
-            verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString());
+            verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString(), any());
         }
 
         @Test
@@ -187,8 +189,8 @@ class BookingServiceUnitTests {
                     .thenReturn(true);
             UUID replacementId = UUID.randomUUID();
             String expectedNote = "Expected ~10:20 AM (subject to queue)";
-            when(repo.insertAppointment(CLINIC, DOCTOR, PATIENT, WINDOW, 3, expectedNote))
-                    .thenReturn(replacementId);
+            when(repo.insertAppointment(CLINIC, DOCTOR, PATIENT, WINDOW, 3, expectedNote,
+                    AppointmentSource.WHATSAPP)).thenReturn(replacementId);
 
             BookingService.RescheduleResult result = reschedule();
 
@@ -202,7 +204,8 @@ class BookingServiceUnitTests {
             order.verify(repo).lockRescheduleRequiredWindow(CLINIC, PATIENT, ORIGINAL);
             order.verify(repo).takeSeat(CLINIC, DOCTOR, WINDOW);
             order.verify(repo).cancelRescheduleRequired(CLINIC, PATIENT, ORIGINAL, ORIGINAL_WINDOW);
-            order.verify(repo).insertAppointment(CLINIC, DOCTOR, PATIENT, WINDOW, 3, expectedNote);
+            order.verify(repo).insertAppointment(CLINIC, DOCTOR, PATIENT, WINDOW, 3, expectedNote,
+                    AppointmentSource.WHATSAPP);
             verify(repo, never()).releaseSeat(any());
         }
 
@@ -217,7 +220,7 @@ class BookingServiceUnitTests {
 
             assertThat(reschedule()).isInstanceOf(BookingService.Stale.class);
             verify(repo).releaseSeat(WINDOW);
-            verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString());
+            verify(repo, never()).insertAppointment(any(), any(), any(), any(), anyInt(), anyString(), any());
         }
     }
 }

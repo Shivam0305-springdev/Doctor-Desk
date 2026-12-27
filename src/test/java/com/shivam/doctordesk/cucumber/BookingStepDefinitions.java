@@ -209,7 +209,8 @@ public class BookingStepDefinitions {
 
         @Override
         public UUID insertAppointment(UUID clinicId, UUID doctorId, UUID patientId, UUID windowId,
-                                      int queuePosition, String expectedNote) {
+                                      int queuePosition, String expectedNote,
+                                      com.shivam.doctordesk.booking.AppointmentSource source) {
             Appointment a = new Appointment(UUID.randomUUID(), doctorId, patientId, windowId, queuePosition, expectedNote);
             appointments.add(a);
             return a.id;
