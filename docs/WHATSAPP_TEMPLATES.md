@@ -113,6 +113,59 @@ Rules baked into the code and this text:
   can rely on handoff alerts. A clinic with no staff contact configured
   records a `NO_STAFF_CONTACT` failure per episode instead of alerting.
 
+## `handoff_staff_reply_v1` (issue #26)
+
+A staff reply (and the return-to-bot notice) goes to the patient as
+free-form text while the patient is inside Meta's 24-hour
+customer-service window — the normal case, since the patient just
+messaged the clinic. Outside that window (staff replying to a handoff
+opened more than a day ago) only an approved Utility template can reach
+the patient, so the same content is sent through this template. Create
+it in WhatsApp Manager with exactly these settings. Name, language and
+variable count/order are a contract with `StaffReplyTemplate`.
+
+| Setting | Value |
+|---|---|
+| Category | **Utility** (reply to an existing patient conversation; no promotional content) |
+| Name | `handoff_staff_reply_v1` |
+| Language | English (`en`) |
+| Header | None |
+| Footer | None |
+| Buttons | None |
+
+Body text (paste exactly; `{{1}}`–`{{2}}` are filled per send):
+
+```text
+Hello, this is {{1}}. {{2}}
+```
+
+Sample values Meta asks for during creation:
+
+| Variable | Meaning | Sample |
+|---|---|---|
+| `{{1}}` | Clinic name | `Test Clinic` |
+| `{{2}}` | Staff message (or the return-to-bot notice) | `Your report is ready. Please visit the clinic to collect it.` |
+
+Rules baked into the code and this text:
+
+- **One template for staff replies and the return-to-bot notice.** The
+  notice text ("You're back with the booking assistant — type menu
+  anytime.") is the `{{2}}` parameter, so no second template needs
+  approval.
+- **Parameters are single-line.** The staff text is flattened
+  (newlines/tabs collapsed) and truncated to 1024 characters for the
+  template form, per Meta's parameter rules; the audit row keeps the
+  reply exactly as staff wrote it. Inside the 24-hour window the
+  free-form text is sent exactly as written.
+- **Until this template is approved, staff replies outside the 24-hour
+  window fail at Meta** and the staff-action row records the failure
+  (visible via the handoff-queue audit endpoint, retryable with the
+  same `Idempotency-Key`). Replies inside the window do not need the
+  template.
+- **Keep `{{2}}` non-promotional.** Staff must not put offers or
+  marketing copy in replies sent through this template; that would
+  break its Utility categorisation.
+
 ## Configuration
 
 Defaults match the templates above, so no configuration is needed for the
@@ -126,9 +179,12 @@ let you edit an approved template's body in place):
 | `WA_TEMPLATE_DOCTOR_UNAVAILABLE_LANGUAGE` | `en` | Approved template language code |
 | `WA_TEMPLATE_HANDOFF_ALERT_NAME` | `handoff_receptionist_alert_v1` | Approved handoff-alert template name |
 | `WA_TEMPLATE_HANDOFF_ALERT_LANGUAGE` | `en` | Approved handoff-alert template language code |
+| `WA_TEMPLATE_STAFF_REPLY_NAME` | `handoff_staff_reply_v1` | Approved staff-reply template name |
+| `WA_TEMPLATE_STAFF_REPLY_LANGUAGE` | `en` | Approved staff-reply template language code |
 
 These map to `whatsapp.templates.doctor-unavailable.*` /
-`whatsapp.templates.handoff-alert.*` in `application.yaml`. A blank value
+`whatsapp.templates.handoff-alert.*` / `whatsapp.templates.staff-reply.*`
+in `application.yaml`. A blank value
 falls back to the default above.
 
 ## How a send flows
@@ -162,3 +218,12 @@ flow with the original doctor preselected (same-specialization alternatives
 where supported) and swaps the appointments atomically on confirm, so the
 original booking is never lost for a replacement that did not book
 (issue #17).
+
+Staff replies and the return-to-bot notice (issue #26) follow the same
+flow: the audit row is inserted `PENDING` inside the session-locking
+transaction, the send happens after commit through `OutboundMessenger`
+with key `staff-reply:<sessionId>:<Idempotency-Key>` (or
+`return-to-bot:<sessionId>:<Idempotency-Key>`), and the audit row is
+completed `SENT`/`FAILED` with the outbound row link. Free-form text is
+used only inside the patient's 24-hour window (latest inbound within
+24 hours); otherwise the `handoff_staff_reply_v1` template above.
