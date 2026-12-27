@@ -29,7 +29,9 @@ import com.shivam.doctordesk.infrastructure.persistence.DoctorScheduleRepository
  *
  * <p>Validation:
  * <ul>
- *   <li>The doctor must be an active doctor of the clinic.</li>
+ *   <li>The doctor must belong to the clinic (an inactive doctor's
+ *       schedule can be prepared; generation creates no windows for them
+ *       until reactivation).</li>
  *   <li>Window code 1-30 chars, start before end, capacity &gt; 0 (the
  *       {@link WindowSpec} rules), effective range not reversed.</li>
  *   <li>An active template must not clash with another active template of
@@ -51,6 +53,22 @@ public class DoctorScheduleService {
 
     /** A holiday mutation plus the generation it triggered. */
     public record HolidayChange(ClinicHoliday holiday, GenerationSummary generation) {
+    }
+
+    /**
+     * One window of a whole-week schedule replacement (portal
+     * {@code PUT /api/doctors/{id}/schedule}, issue #35). {@code id} may
+     * name the existing template to update; when null the template is
+     * matched by {@code (dayOfWeek, windowCode)} or created.
+     */
+    public record TemplateSpec(UUID id, DayOfWeek dayOfWeek, String windowCode,
+                               LocalTime startTime, LocalTime endTime, int capacity,
+                               LocalDate effectiveFrom, LocalDate effectiveTo, boolean active) {
+    }
+
+    /** A whole-week replacement: saved templates, how many were retired, generation. */
+    public record ScheduleReplacement(List<ScheduleTemplate> templates, int deactivatedTemplates,
+                                      GenerationSummary generation) {
     }
 
     private final ClinicRepository clinics;
@@ -132,6 +150,128 @@ public class DoctorScheduleService {
         return new TemplateChange(saved, generation.generateDoctor(clinic, existing.doctorId()));
     }
 
+    /**
+     * Replaces a doctor's whole weekly schedule in one transaction
+     * (issue #35): the proposed set is validated as a set first (split
+     * shifts must be disjoint, one window code per day per overlapping
+     * effective range — the same rules as single-template create/edit),
+     * existing templates matched by id or {@code (day, windowCode)} are
+     * updated in place so their identity and generated-window provenance
+     * survive, unmatched existing templates are deactivated (soft
+     * delete), new ones are created, and generation reconciles the
+     * doctor's future windows once at the end. Booked windows are never
+     * modified by that reconcile. An empty {@code specs} list clears the
+     * schedule.
+     */
+    @Transactional
+    public ScheduleReplacement replaceDoctorTemplates(Clinic clinic, UUID doctorId,
+                                                      List<TemplateSpec> specs) {
+        Objects.requireNonNull(clinic, "clinic");
+        Objects.requireNonNull(specs, "specs");
+        requireDoctor(clinic, doctorId);
+
+        List<ScheduleTemplate> existing = schedules.listTemplates(clinic.id(), doctorId, false);
+        java.util.Map<UUID, ScheduleTemplate> existingById = new java.util.HashMap<>();
+        for (ScheduleTemplate template : existing) {
+            existingById.put(template.id(), template);
+        }
+
+        // Resolve and validate the proposed set before touching anything.
+        List<ScheduleTemplate> proposed = new java.util.ArrayList<>();
+        java.util.Set<UUID> matchedIds = new java.util.HashSet<>();
+        for (TemplateSpec spec : specs) {
+            Objects.requireNonNull(spec, "template spec");
+            String code = validatedCode(spec.windowCode(), spec.startTime(), spec.endTime(),
+                    spec.capacity());
+            validatedEffectiveRange(spec.effectiveFrom(), spec.effectiveTo());
+            ScheduleTemplate match = null;
+            if (spec.id() != null) {
+                match = existingById.get(spec.id());
+                if (match == null) {
+                    throw new ScheduleTemplateNotFoundException("schedule template " + spec.id()
+                            + " not found for doctor " + doctorId + " in clinic " + clinic.id());
+                }
+            } else {
+                for (ScheduleTemplate candidate : existing) {
+                    if (!matchedIds.contains(candidate.id())
+                            && candidate.dayOfWeek() == spec.dayOfWeek()
+                            && candidate.windowCode().equals(code)) {
+                        match = candidate;
+                        break;
+                    }
+                }
+            }
+            if (match != null && !matchedIds.add(match.id())) {
+                throw new IllegalArgumentException(
+                        "schedule template " + match.id() + " is listed more than once");
+            }
+            proposed.add(new ScheduleTemplate(
+                    match == null ? UUID.randomUUID() : match.id(), clinic.id(), doctorId,
+                    Objects.requireNonNull(spec.dayOfWeek(), "dayOfWeek"), code,
+                    spec.startTime(), spec.endTime(), spec.capacity(),
+                    spec.effectiveFrom(), spec.effectiveTo(), spec.active(),
+                    match == null ? null : match.createdAt(),
+                    match == null ? null : match.updatedAt()));
+        }
+        validateProposedSet(proposed);
+
+        int deactivated = 0;
+        for (ScheduleTemplate template : existing) {
+            if (template.active() && !matchedIds.contains(template.id())) {
+                schedules.updateTemplate(new ScheduleTemplate(template.id(), template.clinicId(),
+                        template.doctorId(), template.dayOfWeek(), template.windowCode(),
+                        template.startTime(), template.endTime(), template.capacity(),
+                        template.effectiveFrom(), template.effectiveTo(), false,
+                        template.createdAt(), template.updatedAt()));
+                deactivated++;
+            }
+        }
+        List<ScheduleTemplate> saved = new java.util.ArrayList<>();
+        for (ScheduleTemplate template : proposed) {
+            if (existingById.containsKey(template.id())) {
+                schedules.updateTemplate(template);
+                saved.add(getTemplate(clinic, template.id()));
+            } else {
+                saved.add(schedules.insertTemplate(clinic.id(), doctorId, template.dayOfWeek(),
+                        template.windowCode(), template.startTime(), template.endTime(),
+                        template.capacity(), template.effectiveFrom(), template.effectiveTo(),
+                        template.active()));
+            }
+        }
+        return new ScheduleReplacement(List.copyOf(saved), deactivated,
+                generation.generateDoctor(clinic, doctorId));
+    }
+
+    /** Pairwise clash check over a proposed template set (see class rules). */
+    private static void validateProposedSet(List<ScheduleTemplate> proposed) {
+        for (int i = 0; i < proposed.size(); i++) {
+            ScheduleTemplate candidate = proposed.get(i);
+            if (!candidate.active()) {
+                continue;
+            }
+            for (int j = i + 1; j < proposed.size(); j++) {
+                ScheduleTemplate other = proposed.get(j);
+                if (!other.active() || other.dayOfWeek() != candidate.dayOfWeek()
+                        || !candidate.effectiveRangeOverlaps(other)) {
+                    continue;
+                }
+                if (other.windowCode().equals(candidate.windowCode())) {
+                    throw new IllegalArgumentException("doctor " + candidate.doctorId()
+                            + " already has an active " + candidate.dayOfWeek()
+                            + " template with window code " + candidate.windowCode()
+                            + " in the submitted schedule");
+                }
+                if (candidate.timeOverlaps(other)) {
+                    throw new IllegalArgumentException("schedule window " + candidate.windowCode()
+                            + " (" + candidate.startTime() + "-" + candidate.endTime()
+                            + ") overlaps active " + candidate.dayOfWeek() + " template "
+                            + other.windowCode() + " (" + other.startTime() + "-"
+                            + other.endTime() + ") for doctor " + candidate.doctorId());
+                }
+            }
+        }
+    }
+
     public ScheduleTemplate getTemplate(Clinic clinic, UUID templateId) {
         Objects.requireNonNull(clinic, "clinic");
         Objects.requireNonNull(templateId, "templateId");
@@ -193,9 +333,12 @@ public class DoctorScheduleService {
 
     private void requireDoctor(Clinic clinic, UUID doctorId) {
         Objects.requireNonNull(doctorId, "doctorId");
-        if (clinics.findDoctor(clinic.id(), doctorId).isEmpty()) {
+        // Any state: an inactive doctor's schedule may be prepared before
+        // reactivation (issue #35); generation creates no windows for an
+        // inactive doctor and cancels their generated unbooked ones.
+        if (clinics.findDoctorAnyState(clinic.id(), doctorId).isEmpty()) {
             throw new DoctorNotInClinicException(
-                    "doctor " + doctorId + " is not an active doctor of clinic " + clinic.id());
+                    "doctor " + doctorId + " is not a doctor of clinic " + clinic.id());
         }
     }
 

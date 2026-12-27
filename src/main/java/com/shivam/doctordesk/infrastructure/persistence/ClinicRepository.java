@@ -72,6 +72,23 @@ public class ClinicRepository {
                 .list();
     }
 
+    /**
+     * A doctor of the clinic whether active or not (portal schedule
+     * management, issue #35: an inactive doctor's schedule can be edited
+     * before reactivation; generation creates no windows while inactive).
+     */
+    public Optional<Doctor> findDoctorAnyState(UUID clinicId, UUID doctorId) {
+        return jdbc.sql("""
+                        SELECT id, name, specialization
+                        FROM t_doctor_master
+                        WHERE id = :d AND clinic_id = :c
+                        """)
+                .param("d", doctorId)
+                .param("c", clinicId)
+                .query(ClinicRepository::mapDoctor)
+                .optional();
+    }
+
     public Optional<Doctor> findDoctor(UUID clinicId, UUID doctorId) {
         return jdbc.sql("""
                         SELECT id, name, specialization

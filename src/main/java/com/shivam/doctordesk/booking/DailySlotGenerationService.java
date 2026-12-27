@@ -331,6 +331,7 @@ public class DailySlotGenerationService {
                 // A previously generated, still-bookable window must stop
                 // being offered; booked/blocked ones keep their state.
                 if (existing != null && existing.scheduleTemplateId() != null
+                        && !existing.manualOverride()
                         && slotWindows.cancelUnbookedWindow(existing.id())) {
                     cancelled.add(window.code());
                 }
@@ -349,7 +350,8 @@ public class DailySlotGenerationService {
                 }
                 continue;
             }
-            if (existing.isBooked() || "BLOCKED".equals(existing.status())
+            if (existing.manualOverride() || existing.isBooked()
+                    || "BLOCKED".equals(existing.status())
                     || "UNAVAILABLE".equals(existing.status())) {
                 existingCodes.add(window.code());
             } else if (matches(existing, window)) {
@@ -365,7 +367,8 @@ public class DailySlotGenerationService {
 
         // Generated windows the templates no longer want on this date.
         for (GeneratedWindow existing : existingByCode.values()) {
-            if (existing.scheduleTemplateId() == null || desiredCodes.contains(existing.windowCode())) {
+            if (existing.scheduleTemplateId() == null || existing.manualOverride()
+                    || desiredCodes.contains(existing.windowCode())) {
                 continue;
             }
             if (slotWindows.cancelUnbookedWindow(existing.id())) {

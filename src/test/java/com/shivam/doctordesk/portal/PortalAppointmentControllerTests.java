@@ -69,6 +69,7 @@ class PortalAppointmentControllerTests {
                 new DoctorView(DOCTOR, "Dr A", "General"),
                 new WindowView(WINDOW, "MORNING", DATE, LocalTime.of(10, 0),
                         LocalTime.of(11, 0), 4, 2, 2),
+                LocalTime.of(10, 0), LocalTime.of(11, 0), 4,
                 Instant.now(), Instant.now());
     }
 
@@ -76,7 +77,8 @@ class PortalAppointmentControllerTests {
         AppointmentSummary s = summary();
         return new AppointmentDetail(s.id(), s.clinicId(), s.status(), s.source(),
                 s.queuePosition(), s.expectedTimeNote(), s.notes(), s.patient(), s.doctor(),
-                s.window(), s.createdAt(), s.updatedAt(), List.of());
+                s.window(), s.windowStart(), s.windowEnd(), s.windowCapacity(),
+                s.createdAt(), s.updatedAt(), List.of());
     }
 
     private void authenticate(ClinicRole role) {
@@ -122,7 +124,13 @@ class PortalAppointmentControllerTests {
                 .andExpect(jsonPath("$.content[0].queuePosition").value(2))
                 .andExpect(jsonPath("$.content[0].patient.name").value("Rahul Sharma"))
                 .andExpect(jsonPath("$.content[0].doctor.name").value("Dr A"))
-                .andExpect(jsonPath("$.content[0].window.seatsLeft").value(2));
+                .andExpect(jsonPath("$.content[0].window.seatsLeft").value(2))
+                // Flat slots-model fields the portal UI reads (issue #35).
+                .andExpect(jsonPath("$.content[0].windowStart").value("10:00:00"))
+                .andExpect(jsonPath("$.content[0].windowEnd").value("11:00:00"))
+                .andExpect(jsonPath("$.content[0].windowCapacity").value(4))
+                .andExpect(jsonPath("$.content[0].expectedTimeNote")
+                        .value("Expected ~10:15 AM (subject to queue)"));
     }
 
     @Test

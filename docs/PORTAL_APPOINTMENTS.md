@@ -55,6 +55,7 @@ Appointment object (list item, detail adds `auditTrail`):
   "window":  {"id": "…", "code": "MORNING", "date": "2026-12-28",
               "startTime": "10:00:00", "endTime": "11:00:00",
               "capacity": 4, "bookedCount": 2, "seatsLeft": 2},
+  "windowStart": "10:00:00", "windowEnd": "11:00:00", "windowCapacity": 4,
   "createdAt": "…", "updatedAt": "…"
 }
 ```

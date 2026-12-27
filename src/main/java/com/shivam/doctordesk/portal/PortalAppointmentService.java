@@ -79,10 +79,17 @@ public class PortalAppointmentService {
                              LocalTime endTime, int capacity, int bookedCount, int seatsLeft) {
     }
 
+    /**
+     * {@code windowStart}/{@code windowEnd}/{@code windowCapacity} are
+     * the flat slots-model fields the portal UI reads (issue #35
+     * frontend contract), mirroring the nested {@code window}.
+     */
     public record AppointmentSummary(UUID id, UUID clinicId, AppointmentStatus status,
                                      AppointmentSource source, Integer queuePosition,
                                      String expectedTimeNote, String notes,
                                      PatientView patient, DoctorView doctor, WindowView window,
+                                     LocalTime windowStart, LocalTime windowEnd,
+                                     int windowCapacity,
                                      Instant createdAt, Instant updatedAt) {
 
         static AppointmentSummary from(AppointmentRow row) {
@@ -92,6 +99,7 @@ public class PortalAppointmentService {
                     new DoctorView(row.doctorId(), row.doctorName(), row.specialization()),
                     new WindowView(row.windowId(), row.windowCode(), row.date(), row.startTime(),
                             row.endTime(), row.capacity(), row.bookedCount(), row.seatsLeft()),
+                    row.startTime(), row.endTime(), row.capacity(),
                     row.createdAt(), row.updatedAt());
         }
     }
@@ -112,6 +120,8 @@ public class PortalAppointmentService {
                                     AppointmentSource source, Integer queuePosition,
                                     String expectedTimeNote, String notes,
                                     PatientView patient, DoctorView doctor, WindowView window,
+                                    LocalTime windowStart, LocalTime windowEnd,
+                                    int windowCapacity,
                                     Instant createdAt, Instant updatedAt,
                                     List<AuditView> auditTrail) {
 
@@ -119,7 +129,8 @@ public class PortalAppointmentService {
             AppointmentSummary s = AppointmentSummary.from(row);
             return new AppointmentDetail(s.id(), s.clinicId(), s.status(), s.source(),
                     s.queuePosition(), s.expectedTimeNote(), s.notes(), s.patient(), s.doctor(),
-                    s.window(), s.createdAt(), s.updatedAt(),
+                    s.window(), s.windowStart(), s.windowEnd(), s.windowCapacity(),
+                    s.createdAt(), s.updatedAt(),
                     trail.stream().map(AuditView::from).toList());
         }
     }
