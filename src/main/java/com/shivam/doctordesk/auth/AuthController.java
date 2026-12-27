@@ -3,6 +3,7 @@ package com.shivam.doctordesk.auth;
 import java.util.UUID;
 
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -84,6 +85,7 @@ public class AuthController {
         }
     }
 
+    @PreAuthorize("permitAll()")
     @PostMapping("/login")
     public TokenResponse login(@Valid @RequestBody LoginRequest request,
                                HttpServletRequest httpRequest) {
@@ -91,6 +93,7 @@ public class AuthController {
                 request.identifier(), request.password(), httpRequest.getRemoteAddr()));
     }
 
+    @PreAuthorize("permitAll()")
     @PostMapping("/refresh")
     public TokenResponse refresh(@Valid @RequestBody RefreshRequest request,
                                  HttpServletRequest httpRequest) {
@@ -98,6 +101,7 @@ public class AuthController {
                 request.refreshToken(), httpRequest.getRemoteAddr()));
     }
 
+    @PreAuthorize("permitAll()")
     @PostMapping("/logout")
     public ResponseEntity<Void> logout(@Valid @RequestBody RefreshRequest request,
                                        HttpServletRequest httpRequest) {
@@ -105,12 +109,14 @@ public class AuthController {
         return ResponseEntity.noContent().build();
     }
 
+    @PreAuthorize("isAuthenticated()")
     @GetMapping("/me")
     public UserResponse me() {
         return UserResponse.from(ClinicPrincipal.requireCurrent());
     }
 
     /** Always 202, whether or not the identifier belongs to a user. */
+    @PreAuthorize("permitAll()")
     @PostMapping("/password-reset/request")
     public ResponseEntity<Void> requestPasswordReset(
             @Valid @RequestBody PasswordResetRequest request, HttpServletRequest httpRequest) {
@@ -118,6 +124,7 @@ public class AuthController {
         return ResponseEntity.accepted().build();
     }
 
+    @PreAuthorize("permitAll()")
     @PostMapping("/password-reset/confirm")
     public ResponseEntity<Void> confirmPasswordReset(
             @Valid @RequestBody PasswordResetConfirm request, HttpServletRequest httpRequest) {

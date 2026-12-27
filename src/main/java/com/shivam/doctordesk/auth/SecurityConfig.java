@@ -38,6 +38,9 @@ import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
  * Spring Security wiring for clinic auth (issue #33).
  *
  * <ul>
+ *   <li>CSRF protection stays enabled except for the stateless Bearer
+ *       API ({@code /api/**}, no cookies to forge) and the
+ *       signature-verified Meta webhook.</li>
  *   <li>Stateless JWT resource server: {@code /api/**} requires a clinic
  *       access token, except the public auth endpoints (login, refresh,
  *       logout, password reset), the WhatsApp webhook and health.</li>
@@ -142,7 +145,7 @@ public class SecurityConfig {
                                                    Converter<Jwt, AbstractAuthenticationToken> converter)
             throws Exception {
         http
-                .csrf(csrf -> csrf.disable())
+                .csrf(csrf -> csrf.ignoringRequestMatchers("/api/**", "/webhook", "/webhook/**"))
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
                 .sessionManagement(session ->
                         session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))

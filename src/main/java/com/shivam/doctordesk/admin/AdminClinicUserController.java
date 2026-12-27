@@ -5,6 +5,7 @@ import java.util.UUID;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -37,6 +38,11 @@ import jakarta.validation.Valid;
  */
 @RestController
 @RequestMapping("/api/admin/clinics/{clinicId}/users")
+// Authorization is enforced by AdminApiKeyInterceptor (pilot admin key or
+// clinic ADMIN JWT, tenant-checked) before this controller runs; there is
+// deliberately no method-security rule that would block the admin-key
+// bootstrap path, and the service/controller re-check ADMIN for JWTs.
+@PreAuthorize("permitAll()")
 public class AdminClinicUserController {
 
     private final AuthService auth;
