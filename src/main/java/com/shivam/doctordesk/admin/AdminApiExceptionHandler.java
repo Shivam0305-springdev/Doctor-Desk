@@ -11,7 +11,9 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
+import com.shivam.doctordesk.booking.ClinicHolidayNotFoundException;
 import com.shivam.doctordesk.booking.DoctorNotInClinicException;
+import com.shivam.doctordesk.booking.ScheduleTemplateNotFoundException;
 import com.shivam.doctordesk.booking.UnavailabilityNotFoundException;
 
 import jakarta.servlet.http.HttpServletRequest;
@@ -25,7 +27,8 @@ import jakarta.servlet.http.HttpServletRequest;
  * <ul>
  *   <li>400 — invalid request body, date/time range, or malformed JSON/ids</li>
  *   <li>404 — unknown/inactive clinic, doctor not in the clinic, or an
- *       unavailability id that does not exist in the clinic</li>
+ *       unavailability/schedule-template/holiday id that does not exist in
+ *       the clinic</li>
  *   <li>409 — the unavailability is in a state that forbids the action
  *       (previewing a confirmed record, confirming a closed one)</li>
  * </ul>
@@ -34,7 +37,8 @@ import jakarta.servlet.http.HttpServletRequest;
 public class AdminApiExceptionHandler {
 
     @ExceptionHandler({ClinicNotFoundException.class, DoctorNotInClinicException.class,
-            UnavailabilityNotFoundException.class})
+            UnavailabilityNotFoundException.class, ScheduleTemplateNotFoundException.class,
+            ClinicHolidayNotFoundException.class})
     ProblemDetail notFound(IllegalArgumentException ex, HttpServletRequest request) {
         return problem(HttpStatus.NOT_FOUND, ex.getMessage(), request);
     }

@@ -93,7 +93,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 | Doctors, slots, and appointments schema | Implemented |
 | Booking, cancellation, and atomic seat locking | Implemented |
 | Session timeout and receptionist handoff | Implemented |
-| Daily slot-window generator | Planned |
+| Daily slot-window generator | Implemented (issue #32: schedule templates + holidays, hourly sweep + startup backfill) |
 | Reminder scheduler | Planned |
 | Google Sheet → DB doctor sync | Planned |
 | Multi-tenant and onboarding | Post-pilot |
@@ -203,6 +203,8 @@ All secrets come from environment variables. Never commit them.
 | `NOTIFICATION_REMINDER_ENABLED` | Schedule the one non-responder reminder (default: `true`; `false` pauses scheduling, the follow-up list keeps working) |
 | `NOTIFICATION_REMINDER_DELAY_SECONDS` | Delay after the initial notice is delivered before the one reminder (default: `10800`, 3 hours) |
 | `NOTIFICATION_REMINDER_BATCH_SIZE` | Max reminders enqueued per reminder scan (default: `100`) |
+| `SLOT_GENERATION_ENABLED` | Scheduled slot-window generation sweep + startup backfill (default: `true`; `false` pauses them, admin template edits and the manual-run endpoint still generate) |
+| `SLOT_GENERATION_HORIZON_DAYS` | Days ahead of the clinic-local today to generate windows for (default: `14`) |
 
 ```yaml
 # application.yaml
@@ -339,6 +341,67 @@ cancelled. Stale or duplicate taps (already rescheduled/cancelled,
 completed, no-show, another patient's appointment) change nothing and get a
 clear "can no longer be rescheduled" reply with the main menu.
 
+
+### Admin API: doctor schedule templates, holidays, and slot generation (issue #32)
+
+Bookable windows are generated automatically from recurring schedule
+templates (`t_doctor_schedule`, migration V11): one template is one window
+of one doctor's week, split shifts are several templates for the same day,
+and a weekly off day simply has none. An hourly idempotent sweep plus a
+startup backfill generate windows from the clinic-local today through
+`SLOT_GENERATION_HORIZON_DAYS` ahead (default 14), so the horizon advances
+daily in each clinic's own timezone. Clinic holidays (`t_clinic_holiday`)
+and doctor unavailability produce no windows. Every template/holiday change
+through this API reconciles immediately in the same transaction and returns
+the generation counts (`created`/`updated`/`cancelled`/`skipped*`).
+
+Template-change behaviour, defined: changes apply to **future unbooked
+windows only**. An unbooked generated window is updated to the new
+capacity/timing, cancelled when its template is removed/deactivated or a
+holiday/unavailability covers it, and reactivated if the template returns.
+A **booked window is never modified or cancelled** by generation or by
+template/holiday edits — move those patients through the unavailability
+flow above. Re-running generation creates no duplicates and never resets
+`booked_count`. Overlapping active templates for one doctor/day (same window
+code or overlapping times with overlapping effective ranges) are rejected;
+effective-date the old template to end before its replacement starts to
+change capacity/timing from a future date.
+
+```bash
+# Create a Mon morning template (201). Repeat per day/window for split shifts;
+# omit effectiveTo for open-ended. Windows for the next 14 days appear at once.
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/doctor-schedules" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"doctorId":"<doctorId>","dayOfWeek":"MONDAY","windowCode":"MORNING_10_13",
+       "startTime":"10:00","endTime":"13:00","capacity":12,"effectiveFrom":"2026-12-28"}'
+# -> {"template":{...},"generation":{"created":3,"updated":0,"cancelled":0,...}}
+
+curl "localhost:8080/api/admin/clinics/<clinicId>/doctor-schedules?doctorId=<doctorId>&activeOnly=true" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+curl -X PUT "localhost:8080/api/admin/clinics/<clinicId>/doctor-schedules/<templateId>" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"dayOfWeek":"MONDAY","windowCode":"MORNING_10_13","startTime":"10:00",
+       "endTime":"13:00","capacity":16,"effectiveFrom":"2026-12-28"}'
+curl -X DELETE "localhost:8080/api/admin/clinics/<clinicId>/doctor-schedules/<templateId>" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"   # deactivate; unbooked windows cancelled
+
+# Clinic holiday (whole-clinic closure for one clinic-local date)
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/clinic-holidays" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"holidayDate":"2027-01-01","name":"New Year"}'
+curl "localhost:8080/api/admin/clinics/<clinicId>/clinic-holidays" -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+curl -X DELETE "localhost:8080/api/admin/clinics/<clinicId>/clinic-holidays/<holidayId>" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"   # windows regenerate
+
+# Force generation/reconciliation for one clinic now (idempotent)
+curl -X POST "localhost:8080/api/admin/clinics/<clinicId>/slot-generation/run" \
+  -H "X-Admin-Api-Key: $ADMIN_API_KEY"
+```
+
+The booking date list (today + 6) only offers dates with at least one
+bookable window, and today's windows that have already ended are not
+offered.
+
 ---
 
 ## Webhook Security
@@ -416,7 +479,9 @@ The pilot schema is created by Flyway and uses `clinic_id` on clinic-scoped reco
 | `t_clinic_master` | Clinic profile and WhatsApp `phone_number_id` |
 | `t_doctor_master` | Doctor name, specialization, and clinic association |
 | `t_patient_master` | Patient identity and clinic association |
-| `t_slot_windows` | Bookable time windows and seat capacity |
+| `t_slot_windows` | Bookable time windows and seat capacity (`schedule_template_id` links generated windows to their template) |
+| `t_doctor_schedule` | Recurring doctor schedule templates windows are generated from (issue #32) |
+| `t_clinic_holiday` | Whole-clinic closure dates; no windows are generated (issue #32) |
 | `t_appointment_master` | Appointment records and queue position |
 | `t_chat_sessions` | Per-patient state and JSON context |
 | `t_incoming_payload_log` | Raw Meta callback audit data |
@@ -433,7 +498,7 @@ A deterministic **state machine** (`conversation.ConversationService`) drives bo
 |---|---|---|---|
 | `IDLE` | Book / My appointments / Reception | `book` | `AWAITING_DOCTOR` (skipped if only one doctor) |
 | `AWAITING_DOCTOR` | List of doctors | `doc_<id>` | `AWAITING_DATE` |
-| `AWAITING_DATE` | List: Today, Tomorrow and the next 5 days, or type a date (`25/12`, `25 Dec`, `kal`, …) | `date_<yyyy-MM-dd>` or typed text | `AWAITING_WINDOW` |
+| `AWAITING_DATE` | List: only dates in today + 6 with a bookable window, or type a date (`25/12`, `25 Dec`, `kal`, …) | `date_<yyyy-MM-dd>` or typed text | `AWAITING_WINDOW` |
 | `AWAITING_WINDOW` | List of open time windows | `win_<id>` | `AWAITING_CONFIRM` |
 | `AWAITING_CONFIRM` | Summary + Confirm / Change | `confirm_yes` | `BOOKED_EXPECTED` |
 | any | | "menu", "hi", … | `IDLE` |

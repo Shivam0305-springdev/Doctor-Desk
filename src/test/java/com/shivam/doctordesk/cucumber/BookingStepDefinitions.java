@@ -169,6 +169,21 @@ public class BookingStepDefinitions {
         }
 
         @Override
+        public List<LocalDate> findBookableDates(UUID clinicId, UUID doctorId,
+                                                 LocalDate from, LocalDate to, LocalTime nowTime) {
+            // Mirrors the SQL: a date counts only with a free-seat window, and
+            // on `from` (today) only while a window has not ended yet.
+            return windows.values().stream()
+                    .filter(w -> w.doctorId.equals(doctorId) && w.booked < w.capacity
+                            && !w.date.isBefore(from) && !w.date.isAfter(to)
+                            && (w.date.isAfter(from) || w.end.isAfter(nowTime)))
+                    .map(w -> w.date)
+                    .distinct()
+                    .sorted()
+                    .toList();
+        }
+
+        @Override
         public Optional<SlotWindow> findWindow(UUID clinicId, UUID windowId) {
             Window w = windows.get(windowId);
             return w == null ? Optional.empty() : Optional.of(w.view());

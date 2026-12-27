@@ -42,6 +42,22 @@ public final class OutMsgs {
                 .toList();
     }
 
+    /** List-row titles, in display order. Empty for non-list messages. */
+    public static List<String> optionTitles(OutMsg msg) {
+        Map<String, Object> interactive = (Map<String, Object>) msg.content().get("interactive");
+        if (interactive == null) {
+            return List.of();
+        }
+        Map<String, Object> action = (Map<String, Object>) interactive.get("action");
+        if (!action.containsKey("sections")) {
+            return List.of();
+        }
+        List<Map<String, Object>> sections = (List<Map<String, Object>>) action.get("sections");
+        return ((List<Map<String, Object>>) sections.get(0).get("rows")).stream()
+                .map(r -> (String) r.get("title"))
+                .toList();
+    }
+
     /** Ids from every message in a reply batch, flattened. */
     public static List<String> allOptionIds(List<OutMsg> msgs) {
         return msgs.stream().flatMap(m -> optionIds(m).stream()).toList();

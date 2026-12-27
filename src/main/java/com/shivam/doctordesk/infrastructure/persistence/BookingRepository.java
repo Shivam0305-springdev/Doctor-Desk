@@ -159,6 +159,34 @@ public class BookingRepository {
                 .list();
     }
 
+    /**
+     * Dates in {@code [from, to]} that have at least one bookable window for
+     * the doctor (issue #32): active, available, {@code AVAILABLE} status and
+     * a free seat. On {@code from} itself (the clinic-local today) a window
+     * only counts while it has not ended yet ({@code end_time > nowTime}), so
+     * a day whose windows are all in the past is not offered. Soonest first.
+     */
+    public List<LocalDate> findBookableDates(UUID clinicId, UUID doctorId,
+                                             LocalDate from, LocalDate to, LocalTime nowTime) {
+        return jdbc.sql("""
+                        SELECT DISTINCT slot_date
+                        FROM t_slot_windows
+                        WHERE clinic_id = :c AND doctor_id = :d
+                          AND slot_date >= :from AND slot_date <= :to
+                          AND """ + BOOKABLE_WINDOW + """
+                          AND booked_count < capacity
+                          AND (slot_date > :from OR end_time > :now)
+                        ORDER BY slot_date
+                        """)
+                .param("c", clinicId)
+                .param("d", doctorId)
+                .param("from", from)
+                .param("to", to)
+                .param("now", nowTime)
+                .query(LocalDate.class)
+                .list();
+    }
+
     public Optional<SlotWindow> findWindow(UUID clinicId, UUID windowId) {
         return jdbc.sql("""
                         SELECT id, doctor_id, slot_date, window_code, start_time, end_time, capacity, booked_count,

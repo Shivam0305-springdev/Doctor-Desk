@@ -33,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Daily slot generation tests (issue #22) against H2 (PostgreSQL mode) with
- * DDL mirroring migrations V2 + V5, wired through a real Spring transaction
+ * DDL mirroring migrations V2 + V5 + V11 (template link column), wired through a real Spring transaction
  * manager so generation, unavailability reads and rollback are exercised,
  * not mocked. Flyway stays disabled, matching the existing test setup.
  */
@@ -442,6 +442,7 @@ class DailySlotGenerationServiceTests {
                     is_active BOOLEAN NOT NULL DEFAULT TRUE,
                     is_available BOOLEAN NOT NULL DEFAULT TRUE,
                     status VARCHAR(20) NOT NULL DEFAULT 'AVAILABLE',
+                    schedule_template_id UUID,
                     version BIGINT NOT NULL DEFAULT 0,
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
@@ -453,6 +454,15 @@ class DailySlotGenerationServiceTests {
                     CONSTRAINT chk_slot_window_availability
                         CHECK ((is_available = TRUE AND status = 'AVAILABLE')
                             OR (is_available = FALSE AND status <> 'AVAILABLE')))
+                """).update();
+        jdbc.sql("""
+                CREATE TABLE t_appointment_master (
+                    id UUID PRIMARY KEY, clinic_id UUID NOT NULL, doctor_id UUID NOT NULL,
+                    patient_id UUID NOT NULL, slot_window_id UUID NOT NULL,
+                    queue_position INT, expected_time_note VARCHAR(120),
+                    status VARCHAR(30) NOT NULL DEFAULT 'BOOKED_EXPECTED',
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW())
                 """).update();
     }
 
