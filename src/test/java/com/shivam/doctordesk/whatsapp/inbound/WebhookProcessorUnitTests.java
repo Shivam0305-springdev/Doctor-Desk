@@ -79,7 +79,7 @@ class WebhookProcessorUnitTests {
         ArgumentCaptor<InboundMessage> in = ArgumentCaptor.forClass(InboundMessage.class);
         verify(conversation).handle(eq(CLINIC), in.capture());
         assertThat(in.getValue()).isEqualTo(
-                new InboundMessage("wamid.A", "+919800000001", Kind.TEXT, "hi", null, "TEXT"));
+                new InboundMessage("wamid.A", "+919800000001", Kind.TEXT, "hi", null, "TEXT", "Test"));
         verify(messenger).send(CLINIC, "+919800000001", "wamid.A:0", first);
         verify(messenger).send(CLINIC, "+919800000001", "wamid.A:1", second);
     }

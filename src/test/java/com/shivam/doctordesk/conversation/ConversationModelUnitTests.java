@@ -28,7 +28,8 @@ class ConversationModelUnitTests {
         assertThat(State.values())
                 .filteredOn(State::inBookingFlow)
                 .containsExactlyInAnyOrder(State.AWAITING_DOCTOR, State.AWAITING_DATE,
-                        State.AWAITING_WINDOW, State.AWAITING_CONFIRM);
+                        State.AWAITING_WINDOW, State.AWAITING_NAME_CONFIRM,
+                        State.AWAITING_NAME_INPUT, State.AWAITING_CONFIRM);
     }
 
     @Test

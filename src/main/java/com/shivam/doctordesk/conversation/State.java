@@ -8,13 +8,16 @@ public enum State {
     AWAITING_DOCTOR,
     AWAITING_DATE,
     AWAITING_WINDOW,
+    AWAITING_NAME_CONFIRM,
+    AWAITING_NAME_INPUT,
     AWAITING_CONFIRM,
     BOOKED_EXPECTED,
     HUMAN_HANDOFF;
 
     public boolean inBookingFlow() {
         return this == AWAITING_DOCTOR || this == AWAITING_DATE
-                || this == AWAITING_WINDOW || this == AWAITING_CONFIRM;
+                || this == AWAITING_WINDOW || this == AWAITING_NAME_CONFIRM
+                || this == AWAITING_NAME_INPUT || this == AWAITING_CONFIRM;
     }
 
     /** Treat unknown or legacy values (for example, 'CANCELLED') as IDLE. */

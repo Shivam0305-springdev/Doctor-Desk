@@ -21,11 +21,19 @@ public record WebhookPayload(List<Entry> entry) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    public record Value(Metadata metadata, List<Message> messages, List<Status> statuses) {
+    public record Value(Metadata metadata, List<Contact> contacts, List<Message> messages, List<Status> statuses) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Metadata(@JsonProperty("phone_number_id") String phoneNumberId) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Contact(Profile profile, @JsonProperty("wa_id") String waId) {
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Profile(String name) {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
