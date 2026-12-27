@@ -10,6 +10,7 @@ import com.shivam.doctordesk.booking.AppointmentStatus;
 import com.shivam.doctordesk.booking.SlotWindowStatus;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Kind;
 import com.shivam.doctordesk.infrastructure.persistence.DoctorUnavailabilityRepository.Status;
+import com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository.EventType;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -110,5 +111,21 @@ class DoctorUnavailabilityMigrationUnitTests {
             assertThat(sql).contains("'" + status.name() + "'");
         }
         assertThat(sql).contains("idx_appt_reschedule_required");
+    }
+
+    @Test
+    void v17AddsRevokedAuditEventForPortalRevoke() throws IOException {
+        String sql;
+        try (InputStream in = DoctorUnavailabilityMigrationUnitTests.class
+                .getResourceAsStream("/db/migration/V17__unavailability_revoked_audit_event.sql")) {
+            assertThat(in).as("V17 migration on classpath").isNotNull();
+            sql = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+
+        assertThat(sql).contains("ALTER TABLE t_unavailability_audit_event");
+        assertThat(sql).contains("DROP CONSTRAINT chk_unavailability_audit_event_type");
+        for (EventType eventType : EventType.values()) {
+            assertThat(sql).contains("'" + eventType.name() + "'");
+        }
     }
 }

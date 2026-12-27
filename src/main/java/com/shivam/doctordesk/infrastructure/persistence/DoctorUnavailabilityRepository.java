@@ -168,8 +168,127 @@ public class DoctorUnavailabilityRepository {
                 .list();
     }
 
+    /**
+     * Records for one doctor of a clinic (portal list, issue #36), soonest
+     * date first; {@code from}/{@code to}/{@code status} are optional
+     * filters (null = unbounded / any status, including {@code CLOSED}
+     * history).
+     */
+    public List<DoctorUnavailability> listForDoctor(UUID clinicId, UUID doctorId,
+                                                    LocalDate from, LocalDate to, Status status) {
+        return jdbc.sql(SELECT + """
+                         WHERE clinic_id = :c AND doctor_id = :d
+                           AND (:from IS NULL OR unavailable_date >= :from)
+                           AND (:to IS NULL OR unavailable_date <= :to)
+                           AND (:status IS NULL OR status = :status)
+                         ORDER BY unavailable_date, from_time NULLS FIRST, created_at, id
+                        """)
+                .param("c", clinicId)
+                .param("d", doctorId)
+                .param("from", from, Types.DATE)
+                .param("to", to, Types.DATE)
+                .param("status", status == null ? null : status.name(), Types.VARCHAR)
+                .query(DoctorUnavailabilityRepository::map)
+                .list();
+    }
+
     /** A slot window overlapping an unavailability range. */
     public record AffectedWindow(UUID id, String windowCode, LocalTime start, LocalTime end) {
+    }
+
+    /**
+     * One window an unavailability range overlaps, with the capacity and
+     * booking load staff need for the portal impact preview (issue #36).
+     */
+    public record WindowImpact(UUID id, LocalDate date, String windowCode,
+                               LocalTime start, LocalTime end, int capacity, int bookedCount,
+                               String status, boolean active, boolean available) {
+    }
+
+    /**
+     * One booked appointment an unavailability range touches: still booked
+     * ({@code BOOKED_EXPECTED}/{@code CONFIRMED}, would be marked on
+     * create/confirm) or already {@code RESCHEDULE_REQUIRED} from an
+     * applied preview. Patient name/phone are for the authenticated
+     * clinic staff list only, never sent to patients.
+     */
+    public record AppointmentImpact(UUID appointmentId, UUID windowId, LocalDate date,
+                                    String windowCode, LocalTime windowStart, LocalTime windowEnd,
+                                    UUID patientId, String patientName, String patientPhone,
+                                    String status, Integer queuePosition) {
+    }
+
+    /** Every window of the doctor on {@code date} overlapping the range, start-time order. */
+    public List<WindowImpact> findWindowImpacts(UUID clinicId, UUID doctorId, LocalDate date,
+                                                LocalTime fromTime, LocalTime toTime) {
+        return jdbc.sql("""
+                        SELECT id, slot_date, window_code, start_time, end_time,
+                               capacity, booked_count, status, is_active, is_available
+                        FROM t_slot_windows
+                        WHERE clinic_id = :c AND doctor_id = :d AND slot_date = :date
+                          AND (:from IS NULL OR (start_time < :to AND end_time > :from))
+                        ORDER BY start_time, id
+                        """)
+                .param("c", clinicId)
+                .param("d", doctorId)
+                .param("date", date)
+                .param("from", fromTime, Types.TIME)
+                .param("to", toTime, Types.TIME)
+                .query((rs, i) -> new WindowImpact(
+                        rs.getObject("id", UUID.class),
+                        rs.getObject("slot_date", LocalDate.class),
+                        rs.getString("window_code"),
+                        rs.getObject("start_time", LocalTime.class),
+                        rs.getObject("end_time", LocalTime.class),
+                        rs.getInt("capacity"),
+                        rs.getInt("booked_count"),
+                        rs.getString("status"),
+                        rs.getBoolean("is_active"),
+                        rs.getBoolean("is_available")))
+                .list();
+    }
+
+    /**
+     * Booked / awaiting-decision appointments in the windows the range
+     * overlaps, window start-time then queue order. Completed, no-show,
+     * cancelled and overflow-review appointments are not impact: the
+     * workflow never touches them.
+     */
+    public List<AppointmentImpact> findAppointmentImpacts(UUID clinicId, UUID doctorId,
+                                                          LocalDate date,
+                                                          LocalTime fromTime, LocalTime toTime) {
+        return jdbc.sql("""
+                        SELECT a.id AS appointment_id, a.slot_window_id, w.slot_date,
+                               w.window_code, w.start_time, w.end_time,
+                               a.patient_id, p.full_name AS patient_name,
+                               p.phone_e164 AS patient_phone, a.status, a.queue_position
+                        FROM t_appointment_master a
+                        JOIN t_slot_windows w ON w.id = a.slot_window_id
+                        LEFT JOIN t_patient_master p ON p.id = a.patient_id
+                        WHERE a.clinic_id = :c AND a.doctor_id = :d
+                          AND a.status IN ('BOOKED_EXPECTED', 'CONFIRMED', 'RESCHEDULE_REQUIRED')
+                          AND w.clinic_id = :c AND w.doctor_id = :d AND w.slot_date = :date
+                          AND (:from IS NULL OR (w.start_time < :to AND w.end_time > :from))
+                        ORDER BY w.start_time, a.queue_position NULLS LAST, a.id
+                        """)
+                .param("c", clinicId)
+                .param("d", doctorId)
+                .param("date", date)
+                .param("from", fromTime, Types.TIME)
+                .param("to", toTime, Types.TIME)
+                .query((rs, i) -> new AppointmentImpact(
+                        rs.getObject("appointment_id", UUID.class),
+                        rs.getObject("slot_window_id", UUID.class),
+                        rs.getObject("slot_date", LocalDate.class),
+                        rs.getString("window_code"),
+                        rs.getObject("start_time", LocalTime.class),
+                        rs.getObject("end_time", LocalTime.class),
+                        rs.getObject("patient_id", UUID.class),
+                        rs.getString("patient_name"),
+                        rs.getString("patient_phone"),
+                        rs.getString("status"),
+                        (Integer) rs.getObject("queue_position")))
+                .list();
     }
 
     /**
@@ -285,6 +404,90 @@ public class DoctorUnavailabilityRepository {
                 .param("to", record.toTime(), Types.TIME)
                 .query(UUID.class)
                 .list();
+    }
+
+    /**
+     * Revoke support (issue #36): reopens the {@code BLOCKED} windows this
+     * record's range overlaps that are still in the future clinic-locally
+     * (a later date, or today with {@code end_time} after {@code now}) and
+     * that no other open unavailability still covers. Past windows stay
+     * blocked — history is never rewritten — and windows another open
+     * record covers stay blocked for that record. The record itself must
+     * already be {@code CLOSED} in the caller's transaction so the
+     * other-open check cannot match it. Returns windows restored.
+     */
+    public int restoreFutureWindows(DoctorUnavailability record, LocalDate today, LocalTime now) {
+        return jdbc.sql("""
+                        UPDATE t_slot_windows w
+                        SET is_active = TRUE, is_available = TRUE, status = 'AVAILABLE',
+                            version = version + 1, updated_at = NOW()
+                        WHERE w.clinic_id = :c AND w.doctor_id = :d AND w.slot_date = :date
+                          AND (:from IS NULL OR (w.start_time < :to AND w.end_time > :from))
+                          AND w.status = 'BLOCKED'
+                          AND (w.slot_date > :today
+                               OR (w.slot_date = :today AND w.end_time > :now))
+                          AND NOT EXISTS (
+                              SELECT 1 FROM t_doctor_unavailability u
+                              WHERE u.clinic_id = w.clinic_id AND u.doctor_id = w.doctor_id
+                                AND u.unavailable_date = w.slot_date
+                                AND u.id <> :id AND u.status <> 'CLOSED'
+                                AND (u.from_time IS NULL
+                                     OR (w.start_time < u.to_time AND w.end_time > u.from_time)))
+                        """)
+                .param("c", record.clinicId())
+                .param("d", record.doctorId())
+                .param("date", record.unavailableDate())
+                .param("from", record.fromTime(), Types.TIME)
+                .param("to", record.toTime(), Types.TIME)
+                .param("today", today)
+                .param("now", now)
+                .param("id", record.id())
+                .update();
+    }
+
+    /**
+     * Revoke support for a never-notified draft (issue #36): appointments
+     * the draft's preview marked {@code RESCHEDULE_REQUIRED} in still-
+     * future windows go back to {@code BOOKED_EXPECTED} (the original
+     * booked/confirmed distinction is not stored, so the plain booked
+     * state is restored), unless another open unavailability still
+     * covers their window. Never call this for a notified record:
+     * those patients were told to reschedule/cancel and their pending
+     * decision must stand. Returns appointments restored.
+     */
+    public int restoreAppointmentsForRevokedDraft(DoctorUnavailability record,
+                                                  LocalDate today, LocalTime now) {
+        return jdbc.sql("""
+                        UPDATE t_appointment_master a
+                        SET status = 'BOOKED_EXPECTED', updated_at = NOW()
+                        WHERE a.clinic_id = :c AND a.doctor_id = :d
+                          AND a.status = 'RESCHEDULE_REQUIRED'
+                          AND a.slot_window_id IN (
+                              SELECT w.id FROM t_slot_windows w
+                              WHERE w.clinic_id = :c AND w.doctor_id = :d
+                                AND w.slot_date = :date
+                                AND (:from IS NULL OR (w.start_time < :to AND w.end_time > :from))
+                                AND (w.slot_date > :today
+                                     OR (w.slot_date = :today AND w.end_time > :now))
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM t_doctor_unavailability u
+                                    WHERE u.clinic_id = w.clinic_id
+                                      AND u.doctor_id = w.doctor_id
+                                      AND u.unavailable_date = w.slot_date
+                                      AND u.id <> :id AND u.status <> 'CLOSED'
+                                      AND (u.from_time IS NULL
+                                           OR (w.start_time < u.to_time
+                                               AND w.end_time > u.from_time))))
+                        """)
+                .param("c", record.clinicId())
+                .param("d", record.doctorId())
+                .param("date", record.unavailableDate())
+                .param("from", record.fromTime(), Types.TIME)
+                .param("to", record.toTime(), Types.TIME)
+                .param("today", today)
+                .param("now", now)
+                .param("id", record.id())
+                .update();
     }
 
     /**
