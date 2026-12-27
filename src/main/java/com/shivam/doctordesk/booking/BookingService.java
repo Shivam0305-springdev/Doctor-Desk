@@ -73,8 +73,22 @@ public class BookingService {
         return cancelled;
     }
 
+    /** Patient booking from WhatsApp chat. */
     @Transactional
     public Result book(UUID clinicId, UUID patientId, UUID doctorId, UUID windowId, String doctorName) {
+        return book(clinicId, patientId, doctorId, windowId, doctorName, AppointmentSource.WHATSAPP);
+    }
+
+    /**
+     * Book one seat, recording where the booking came from (issue #34).
+     * WhatsApp bookings and reception walk-ins share this exact path —
+     * same window validation, same same-day duplicate check, same atomic
+     * {@code takeSeat} — so the two channels compete for the same
+     * capacity and can never overbook each other.
+     */
+    @Transactional
+    public Result book(UUID clinicId, UUID patientId, UUID doctorId, UUID windowId, String doctorName,
+                       AppointmentSource source) {
         Optional<SlotWindow> window = booking.findWindow(clinicId, windowId);
         if (window.isEmpty() || !window.get().doctorId().equals(doctorId) || !window.get().acceptsBookings()) {
             return new Full(); // The window is no longer valid/available; treat it as unavailable
@@ -88,7 +102,7 @@ public class BookingService {
         if (taken.isEmpty()) {
             return new Full();
         }
-        return insertBooked(clinicId, patientId, doctorId, windowId, doctorName, taken.get());
+        return insertBooked(clinicId, patientId, doctorId, windowId, doctorName, taken.get(), source);
     }
 
     /**
@@ -141,21 +155,23 @@ public class BookingService {
             return new Stale();
         }
 
-        Booked booked = insertBooked(clinicId, patientId, doctorId, windowId, doctorName, taken.get());
+        Booked booked = insertBooked(clinicId, patientId, doctorId, windowId, doctorName, taken.get(),
+                AppointmentSource.WHATSAPP);
         // Patient response audit (issue #24), same transaction as the move.
         audit.recordPatientResponse(clinicId, originalAppointmentId, EventType.PATIENT_RESCHEDULED);
         return new Rescheduled(booked);
     }
 
     private Booked insertBooked(UUID clinicId, UUID patientId, UUID doctorId, UUID windowId,
-                                String doctorName, Taken t) {
+                                String doctorName, Taken t, AppointmentSource source) {
         int queuePosition = t.bookedCount();
         long windowMins = Duration.between(t.start(), t.end()).toMinutes();
         long perPatient = Math.max(1, windowMins / Math.max(1, t.capacity()));
         LocalTime expected = t.start().plusMinutes(perPatient * (queuePosition - 1L));
         String note = "Expected ~" + expected.format(Fmt.TIME) + " (subject to queue)";
 
-        UUID appointmentId = booking.insertAppointment(clinicId, doctorId, patientId, windowId, queuePosition, note);
+        UUID appointmentId = booking.insertAppointment(clinicId, doctorId, patientId, windowId, queuePosition, note,
+                source);
         return new Booked(appointmentId, queuePosition, note, t.date(), t.start(), t.end(), doctorName);
     }
 }

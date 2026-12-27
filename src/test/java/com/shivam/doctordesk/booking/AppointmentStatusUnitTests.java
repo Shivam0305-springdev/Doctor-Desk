@@ -85,4 +85,57 @@ class AppointmentStatusUnitTests {
                 LocalTime.of(10, 0), LocalTime.of(11, 0), 4, 1, true, SlotWindowStatus.UNAVAILABLE);
         assertThat(inconsistent.acceptsBookings()).isFalse();
     }
+
+    @Test
+    void portalStateMachineAllowsOnlyStaffTransitions() {
+        // Expected/arrived flow (issue #34).
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.canTransitionTo(AppointmentStatus.CONFIRMED)).isTrue();
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.canTransitionTo(AppointmentStatus.COMPLETED)).isTrue();
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.canTransitionTo(AppointmentStatus.NO_SHOW)).isTrue();
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.canTransitionTo(AppointmentStatus.CANCELLED)).isTrue();
+        assertThat(AppointmentStatus.CONFIRMED.canTransitionTo(AppointmentStatus.COMPLETED)).isTrue();
+        assertThat(AppointmentStatus.CONFIRMED.canTransitionTo(AppointmentStatus.NO_SHOW)).isTrue();
+        assertThat(AppointmentStatus.CONFIRMED.canTransitionTo(AppointmentStatus.CANCELLED)).isTrue();
+        // Never backwards, never same-status, never staff-set system statuses.
+        assertThat(AppointmentStatus.CONFIRMED.canTransitionTo(AppointmentStatus.BOOKED_EXPECTED)).isFalse();
+        assertThat(AppointmentStatus.CONFIRMED.canTransitionTo(AppointmentStatus.CONFIRMED)).isFalse();
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.canTransitionTo(AppointmentStatus.RESCHEDULE_REQUIRED)).isFalse();
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.canTransitionTo(AppointmentStatus.OVERFLOW_REVIEW)).isFalse();
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.canTransitionTo(null)).isFalse();
+        // Doctor-unavailable: staff may only cancel (moving is reschedule).
+        assertThat(AppointmentStatus.RESCHEDULE_REQUIRED.canTransitionTo(AppointmentStatus.CANCELLED)).isTrue();
+        assertThat(AppointmentStatus.RESCHEDULE_REQUIRED.canTransitionTo(AppointmentStatus.CONFIRMED)).isFalse();
+        assertThat(AppointmentStatus.RESCHEDULE_REQUIRED.canTransitionTo(AppointmentStatus.COMPLETED)).isFalse();
+        assertThat(AppointmentStatus.RESCHEDULE_REQUIRED.canTransitionTo(AppointmentStatus.NO_SHOW)).isFalse();
+        // Overflow review: accept or reject only.
+        assertThat(AppointmentStatus.OVERFLOW_REVIEW.canTransitionTo(AppointmentStatus.CONFIRMED)).isTrue();
+        assertThat(AppointmentStatus.OVERFLOW_REVIEW.canTransitionTo(AppointmentStatus.CANCELLED)).isTrue();
+        assertThat(AppointmentStatus.OVERFLOW_REVIEW.canTransitionTo(AppointmentStatus.COMPLETED)).isFalse();
+        // Terminal statuses never move (double-cancel safety).
+        for (AppointmentStatus terminal : new AppointmentStatus[]{
+                AppointmentStatus.CANCELLED, AppointmentStatus.COMPLETED, AppointmentStatus.NO_SHOW}) {
+            assertThat(terminal.isTerminal()).isTrue();
+            for (AppointmentStatus target : AppointmentStatus.values()) {
+                assertThat(terminal.canTransitionTo(target)).isFalse();
+            }
+        }
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.isTerminal()).isFalse();
+    }
+
+    @Test
+    void portalReschedulableAndStaffTargetsAndSourceModel() {
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.isPortalReschedulable()).isTrue();
+        assertThat(AppointmentStatus.CONFIRMED.isPortalReschedulable()).isTrue();
+        assertThat(AppointmentStatus.RESCHEDULE_REQUIRED.isPortalReschedulable()).isTrue();
+        assertThat(AppointmentStatus.OVERFLOW_REVIEW.isPortalReschedulable()).isFalse();
+        assertThat(AppointmentStatus.CANCELLED.isPortalReschedulable()).isFalse();
+        assertThat(AppointmentStatus.CONFIRMED.isStaffTarget()).isTrue();
+        assertThat(AppointmentStatus.BOOKED_EXPECTED.isStaffTarget()).isFalse();
+
+        assertThat(AppointmentSource.fromDb("WALK_IN")).isEqualTo(AppointmentSource.WALK_IN);
+        assertThat(AppointmentSource.fromDb(null)).isEqualTo(AppointmentSource.WHATSAPP);
+        assertThat(AppointmentSource.WALK_IN.isStaffCreatable()).isTrue();
+        assertThat(AppointmentSource.PORTAL.isStaffCreatable()).isTrue();
+        assertThat(AppointmentSource.WHATSAPP.isStaffCreatable()).isFalse();
+    }
 }

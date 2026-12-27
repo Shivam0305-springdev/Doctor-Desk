@@ -12,6 +12,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.shivam.doctordesk.booking.AppointmentSource;
 import com.shivam.doctordesk.booking.AppointmentStatus;
 import com.shivam.doctordesk.booking.SlotWindowStatus;
 
@@ -256,16 +257,30 @@ public class BookingRepository {
         return n != null && n > 0;
     }
 
+    /** WhatsApp booking insert: the source is {@link AppointmentSource#WHATSAPP}. */
     public UUID insertAppointment(UUID clinicId, UUID doctorId, UUID patientId, UUID windowId,
                                   int queuePosition, String expectedNote) {
+        return insertAppointment(clinicId, doctorId, patientId, windowId, queuePosition,
+                expectedNote, AppointmentSource.WHATSAPP);
+    }
+
+    /**
+     * Insert a booked appointment recording where the booking came from
+     * (issue #34, migration V15): WhatsApp chat, a reception walk-in, or
+     * a staff portal booking. The seat must already have been taken with
+     * {@link #takeSeat} in the same transaction.
+     */
+    public UUID insertAppointment(UUID clinicId, UUID doctorId, UUID patientId, UUID windowId,
+                                  int queuePosition, String expectedNote,
+                                  AppointmentSource source) {
         // Id generated here instead of RETURNING the database default, so the
         // H2 test suite exercises this exact SQL (see takeSeat).
         UUID id = UUID.randomUUID();
         jdbc.sql("""
                         INSERT INTO t_appointment_master
                             (id, clinic_id, doctor_id, patient_id, slot_window_id, queue_position,
-                             expected_time_note, status)
-                        VALUES (:id, :c, :d, :p, :w, :q, :n, :status)
+                             expected_time_note, status, source)
+                        VALUES (:id, :c, :d, :p, :w, :q, :n, :status, :source)
                         """)
                 .param("id", id)
                 .param("c", clinicId)
@@ -275,8 +290,33 @@ public class BookingRepository {
                 .param("q", queuePosition)
                 .param("n", expectedNote)
                 .param("status", AppointmentStatus.BOOKED_EXPECTED.name())
+                .param("source", (source == null ? AppointmentSource.WHATSAPP : source).name())
                 .update();
         return id;
+    }
+
+    /**
+     * Like {@link #hasActiveAppointment}, ignoring one appointment: the
+     * portal reschedule check (issue #34), where the appointment being
+     * moved is itself active on the target doctor/day and must not block
+     * its own move. Another active appointment that day still blocks it.
+     */
+    public boolean hasActiveAppointmentExcluding(UUID patientId, UUID doctorId, LocalDate date,
+                                                 UUID excludeAppointmentId) {
+        Integer n = jdbc.sql("""
+                        SELECT COUNT(*)
+                        FROM t_appointment_master a
+                        JOIN t_slot_windows w ON w.id = a.slot_window_id
+                        WHERE a.patient_id = :p AND a.doctor_id = :d AND w.slot_date = :date
+                          AND a.id <> :exclude
+                          AND a.status IN """ + ACTIVE_STATUSES)
+                .param("p", patientId)
+                .param("d", doctorId)
+                .param("date", date)
+                .param("exclude", excludeAppointmentId)
+                .query(Integer.class)
+                .single();
+        return n != null && n > 0;
     }
 
     public List<AppointmentView> upcomingForPatient(UUID clinicId, UUID patientId, LocalDate today) {

@@ -478,6 +478,7 @@ class UnavailabilityEndToEndTests {
                     patient_id UUID, slot_window_id UUID NOT NULL, queue_position INT,
                     expected_time_note VARCHAR(120),
                     status VARCHAR(30) NOT NULL DEFAULT 'BOOKED_EXPECTED',
+                    source VARCHAR(20) NOT NULL DEFAULT 'WHATSAPP',
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
                     CONSTRAINT chk_appointment_status
