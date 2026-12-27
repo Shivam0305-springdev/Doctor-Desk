@@ -55,9 +55,67 @@ Rules baked into the code and this text:
   payloads come back on the webhook when the patient taps. If the button
   order in Meta is ever changed, the payloads would land on the wrong labels.
 
+## `handoff_receptionist_alert_v1` (issue #25)
+
+The receptionist handoff alert goes to the clinic's configured staff
+WhatsApp number(s). A staff number usually never messages the clinic bot,
+so it is normally **outside** the 24-hour customer-service window and only
+an approved Utility template can reach it. (If the staff number did
+message the clinic within the last 24 hours, the code sends the same
+content as free-form text instead; the window is checked against the
+inbound log for that exact number, never assumed.) Create this template
+in WhatsApp Manager with exactly these settings. Name, language and
+variable count/order are a contract with `HandoffAlertTemplate`.
+
+| Setting | Value |
+|---|---|
+| Category | **Utility** (operational alert to clinic staff about a patient waiting for reception; no promotional content) |
+| Name | `handoff_receptionist_alert_v1` |
+| Language | English (`en`) |
+| Header | None |
+| Footer | None |
+| Buttons | None |
+
+Body text (paste exactly; `{{1}}`–`{{7}}` are filled per handoff episode):
+
+```text
+Patient needs reception at {{1}}. Patient: {{2}}. Phone: {{3}}. Reason: {{4}}. Last message: {{5}}. Time: {{6}}. Appointment: {{7}}. Please reply to the patient on WhatsApp.
+```
+
+Sample values Meta asks for during creation:
+
+| Variable | Meaning | Sample |
+|---|---|---|
+| `{{1}}` | Clinic name | `Test Clinic` |
+| `{{2}}` | Patient name | `Test Patient` |
+| `{{3}}` | Patient phone (full, staff only) | `+919800000001` |
+| `{{4}}` | Handoff reason (escalations add a reminder marker) | `Unrecognised message` |
+| `{{5}}` | Last patient message summary | `what are your fees?` |
+| `{{6}}` | Handoff time, clinic-local | `27 Dec 2026, 3:30 PM` |
+| `{{7}}` | Active appointment context | `Dr A, 28 Dec 2026, 10:00 AM - 11:00 AM (BOOKED_EXPECTED)` |
+
+Rules baked into the code and this text:
+
+- **Full patient phone only in the staff message.** Application logs mask
+  patient and staff numbers and never carry the patient name or message
+  summary. Only numbers configured per clinic via the admin
+  `handoff-contacts` API receive alerts.
+- **One template for initial alerts and escalations.** Re-notifies reuse
+  this template with a `(reminder N, still waiting)` marker in `{{4}}`, so
+  no second template needs approval.
+- **Parameters are single-line.** The code flattens whitespace/newlines
+  and truncates the summary before sending, per Meta's parameter rules.
+- **Until this template is approved, staff alerts outside the 24-hour
+  window fail at Meta** and the notification row records the failure
+  (visible on the admin handoff-episodes list, retried with backoff, then
+  terminally `FAILED`). Approving this template — and configuring at
+  least one staff contact per clinic — is required before a pilot clinic
+  can rely on handoff alerts. A clinic with no staff contact configured
+  records a `NO_STAFF_CONTACT` failure per episode instead of alerting.
+
 ## Configuration
 
-Defaults match the template above, so no configuration is needed for the
+Defaults match the templates above, so no configuration is needed for the
 pilot. Override only if the approved template in Meta has a different
 name/language (for example a `..._v2` after a wording change — Meta does not
 let you edit an approved template's body in place):
@@ -66,9 +124,12 @@ let you edit an approved template's body in place):
 |---|---|---|
 | `WA_TEMPLATE_DOCTOR_UNAVAILABLE_NAME` | `doctor_unavailable_reschedule_v1` | Approved template name |
 | `WA_TEMPLATE_DOCTOR_UNAVAILABLE_LANGUAGE` | `en` | Approved template language code |
+| `WA_TEMPLATE_HANDOFF_ALERT_NAME` | `handoff_receptionist_alert_v1` | Approved handoff-alert template name |
+| `WA_TEMPLATE_HANDOFF_ALERT_LANGUAGE` | `en` | Approved handoff-alert template language code |
 
-These map to `whatsapp.templates.doctor-unavailable.name` / `.language` in
-`application.yaml`. A blank value falls back to the default above.
+These map to `whatsapp.templates.doctor-unavailable.*` /
+`whatsapp.templates.handoff-alert.*` in `application.yaml`. A blank value
+falls back to the default above.
 
 ## How a send flows
 
@@ -79,6 +140,15 @@ a `PENDING` row in `t_outbound_messages` with message type `TEMPLATE` and
 the caller's idempotency key, then the Meta Graph API call, then `SENT`
 (with the wamid) or `FAILED` (with Meta's error code/message). A repeat call
 with the same idempotency key sends nothing twice.
+
+The handoff alert follows the same flow: entering `HUMAN_HANDOFF` (or an
+emergency keyword) opens one episode and enqueues one alert per staff
+contact in the conversation transaction (`t_handoff_episodes` /
+`t_handoff_notifications`, migration V12); dispatch after commit sends
+through `OutboundMessenger` with the notification's idempotency key
+(`handoff:<episodeId>:<kind>:<escalationNumber>:<staffContactId>`), and
+unacknowledged episodes escalate after the clinic's configured delay
+(default 15 minutes).
 
 Deciding *when* to send — consuming a `CONFIRMED` doctor-unavailability
 record and notifying every affected patient — is the outbox/dispatch step of

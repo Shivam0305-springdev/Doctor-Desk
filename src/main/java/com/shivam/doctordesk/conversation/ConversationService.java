@@ -18,7 +18,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.shivam.doctordesk.booking.BookingService;
+import com.shivam.doctordesk.common.Fmt;
 import com.shivam.doctordesk.common.JsonSupport;
+import com.shivam.doctordesk.conversation.HandoffNotifier.HandoffRequest;
+import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.Reason;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.AppointmentView;
 import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.ReschedulableAppointment;
@@ -57,6 +60,10 @@ import com.shivam.doctordesk.whatsapp.inbound.InboundMessage.Kind;
  * that have already ended are never offered, and a stale tap on one is bounced back to the window list.
  * Unrecognised free text or unsupported media moves the session to HUMAN_HANDOFF, except at AWAITING_DATE,
  * where typed text is read as a date and unreadable input re-prompts.
+ * Entering HUMAN_HANDOFF (and emergency keywords, which keep the current state) opens exactly one
+ * handoff episode and alerts the clinic's staff number(s) via {@link HandoffNotifier} (issue #25);
+ * repeat messages during handoff stay silent and never re-notify, and leaving handoff
+ * (menu / cancel / reschedule / 12-hour timeout) closes the episode.
  */
 @Service
 public class ConversationService {
@@ -131,18 +138,33 @@ public class ConversationService {
         SessionContext ctx = readContext(session.contextJson());
 
         // 3. Handle timeouts
+        State enteredState = state;
         OffsetDateTime now = OffsetDateTime.now();
         if (state.inBookingFlow() && session.updatedAt().plus(FLOW_TIMEOUT).isBefore(now)) {
             state = State.IDLE;
             ctx = SessionContext.empty();
         }
-        if (state == State.HUMAN_HANDOFF && session.updatedAt().plus(HANDOFF_TIMEOUT).isBefore(now)) {
+        boolean handoffTimedOut = state == State.HUMAN_HANDOFF
+                && session.updatedAt().plus(HANDOFF_TIMEOUT).isBefore(now);
+        if (handoffTimedOut) {
             state = State.IDLE;
             ctx = SessionContext.empty();
+            // Close the stale episode first, so this same message can open
+            // (and notify) a fresh one if it hands off again (issue #25).
+            handoff.episodeEnded(clinic, in.fromPhone(), "HANDOFF_TIMEOUT");
         }
 
         // 4. Decide and persist
         Step step = decide(clinic, patient, state, ctx, in);
+        if (enteredState == State.HUMAN_HANDOFF && !handoffTimedOut
+                && step.state() != State.HUMAN_HANDOFF) {
+            // Menu / cancel / reschedule tap left handoff: stop escalation.
+            handoff.episodeEnded(clinic, in.fromPhone(), "PATIENT_LEFT_HANDOFF");
+        }
+        if (step.silent() && step.state() == State.HUMAN_HANDOFF) {
+            // Repeat message during handoff: record activity, never re-notify.
+            handoff.patientMessagedDuringHandoff(clinic, in.fromPhone());
+        }
         if (step.silent()) {
             sessions.touchInbound(session.id());
         } else {
@@ -159,6 +181,11 @@ public class ConversationService {
         String id = (in.kind() == Kind.REPLY && in.replyId() != null) ? in.replyId() : "";
 
         if (isEmergency(text)) {
+            // Emergency keywords alert staff immediately (issue #25) but keep
+            // the conversation state: the patient is told to call emergency
+            // services first, and an open episode escalates until staff
+            // acknowledge it. Repeat emergency messages reuse the episode.
+            notifyHandoff(clinic, patient, in, Reason.EMERGENCY);
             return Step.of(state, ctx, Replies.emergency(clinic));
         }
         if (id.equals("menu") || MENU_WORDS.contains(text)) {
@@ -178,7 +205,7 @@ public class ConversationService {
             return Step.silent(state, ctx); // The receptionist is handling the chat; keep the bot silent
         }
         if (id.equals("reception") || wantsReception(text)) {
-            return toHuman(clinic, in);
+            return toHuman(clinic, patient, in, Reason.RECEPTION_COMMAND);
         }
         if (id.startsWith("appt_")) {
             return showAppointmentActions(clinic, patientId, id);
@@ -199,7 +226,8 @@ public class ConversationService {
         // Input outside the template flow (unrecognised free text or unsupported media) goes to a human.
         // Template button taps continue below, so stale or invalid buttons still re-prompt.
         if (in.kind() != Kind.REPLY) {
-            return toHuman(clinic, in);
+            return toHuman(clinic, patient, in,
+                    in.kind() == Kind.UNSUPPORTED ? Reason.UNSUPPORTED_MEDIA : Reason.UNRECOGNISED_TEXT);
         }
 
         return switch (state) {
@@ -410,9 +438,45 @@ public class ConversationService {
     }
 
     /** Single hand-off point for input the state machine cannot handle; the planned LLM fallback plugs in here. */
-    private Step toHuman(Clinic clinic, InboundMessage in) {
-        handoff.requested(clinic, in.fromPhone());
+    private Step toHuman(Clinic clinic, Patient patient, InboundMessage in, Reason reason) {
+        notifyHandoff(clinic, patient, in, reason);
         return Step.of(State.HUMAN_HANDOFF, SessionContext.empty(), Replies.handoff());
+    }
+
+    /**
+     * Opens the handoff episode and enqueues the staff alert (issue #25) in
+     * this transaction; the WhatsApp send itself happens after commit, so a
+     * notification failure can never break the patient flow. The snapshot
+     * carries clinic/patient/reason/last-message context plus the next
+     * active appointment, if any.
+     */
+    private void notifyHandoff(Clinic clinic, Patient patient, InboundMessage in, Reason reason) {
+        Optional<AppointmentView> active = booking
+                .upcomingForPatient(clinic.id(), patient.id(), LocalDate.now(clinic.zone()))
+                .stream().findFirst();
+        String appointmentSummary = active.map(a -> a.doctorName() + ", "
+                + a.date().format(Fmt.DATE) + ", " + Fmt.window(a.start(), a.end())
+                + " (" + a.status() + ")").orElse(null);
+        handoff.requested(new HandoffRequest(
+                clinic, patient.id(), in.fromPhone(), patient.fullName(), reason,
+                lastMessageSummary(in, reason),
+                active.map(AppointmentView::id).orElse(null), appointmentSummary));
+    }
+
+    /** Staff-facing summary of the triggering message; never logged. */
+    private static String lastMessageSummary(InboundMessage in, Reason reason) {
+        return switch (reason) {
+            case UNSUPPORTED_MEDIA -> "Unsupported media: "
+                    + (in.msgType() == null ? "UNKNOWN" : in.msgType());
+            case RECEPTION_COMMAND -> in.kind() == Kind.REPLY
+                    ? "Tapped the Reception option"
+                    : textOrPlaceholder(in);
+            case UNRECOGNISED_TEXT, EMERGENCY -> textOrPlaceholder(in);
+        };
+    }
+
+    private static String textOrPlaceholder(InboundMessage in) {
+        return in.text() == null || in.text().isBlank() ? "(no text message)" : in.text().strip();
     }
 
     private Step startBooking(Clinic clinic, UUID patientId) {

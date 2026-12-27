@@ -27,6 +27,7 @@ import com.shivam.doctordesk.infrastructure.persistence.BookingRepository.SlotWi
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Doctor;
+import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.Reason;
 import com.shivam.doctordesk.infrastructure.persistence.MessageLogRepository;
 import com.shivam.doctordesk.infrastructure.persistence.SessionRepository;
 import com.shivam.doctordesk.infrastructure.persistence.SessionRepository.ChatSession;
@@ -155,6 +156,20 @@ class ConversationServiceUnitTests {
         return json.fromJson(ctx.getValue(), SessionContext.class);
     }
 
+    /** Issue #25: exactly one staff-alert request, with clinic/patient/reason context. */
+    private HandoffNotifier.HandoffRequest verifyHandoffRequested(Reason reason) {
+        ArgumentCaptor<HandoffNotifier.HandoffRequest> captor =
+                ArgumentCaptor.forClass(HandoffNotifier.HandoffRequest.class);
+        verify(handoff).requested(captor.capture());
+        HandoffNotifier.HandoffRequest request = captor.getValue();
+        assertThat(request.clinic()).isEqualTo(CLINIC);
+        assertThat(request.patientId()).isEqualTo(PATIENT_ID);
+        assertThat(request.patientPhone()).isEqualTo(PHONE);
+        assertThat(request.patientName()).isEqualTo("Test Patient");
+        assertThat(request.reason()).isEqualTo(reason);
+        return request;
+    }
+
     // ------------------------------------------------------------------ pipeline
 
     @Test
@@ -218,7 +233,8 @@ class ConversationServiceUnitTests {
             assertThat(body(out.get(0))).contains("112").contains(CLINIC.displayPhone());
             assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
             assertThat(savedContext()).isEqualTo(ctx);
-            verifyNoInteractions(handoff);
+            // Issue #25: staff are alerted immediately, state is unchanged.
+            assertThat(verifyHandoffRequested(Reason.EMERGENCY).lastMessageSummary()).isEqualTo(message);
         }
 
         @Test
@@ -228,6 +244,7 @@ class ConversationServiceUnitTests {
             List<OutMsg> out = service.handle(CLINIC, text("accident"));
 
             assertThat(body(out.get(0))).contains("112");
+            verifyHandoffRequested(Reason.EMERGENCY);
         }
     }
 
@@ -242,7 +259,7 @@ class ConversationServiceUnitTests {
 
             assertThat(out).hasSize(1);
             assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
-            verify(handoff).requested(CLINIC, PHONE);
+            verifyHandoffRequested(Reason.RECEPTION_COMMAND);
         }
 
         @ParameterizedTest
@@ -251,7 +268,7 @@ class ConversationServiceUnitTests {
             service.handle(CLINIC, text(message));
 
             assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
-            verify(handoff).requested(CLINIC, PHONE);
+            verifyHandoffRequested(Reason.RECEPTION_COMMAND);
         }
 
         @Test
@@ -260,7 +277,22 @@ class ConversationServiceUnitTests {
 
             assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
             assertThat(savedContext()).isEqualTo(SessionContext.empty());
-            verify(handoff).requested(CLINIC, PHONE);
+            verifyHandoffRequested(Reason.UNRECOGNISED_TEXT);
+        }
+
+        @Test
+        void handoffAlertCarriesActiveAppointmentContext() {
+            UUID appointmentId = UUID.randomUUID();
+            when(booking.upcomingForPatient(eq(CLINIC.id()), eq(PATIENT_ID), any())).thenReturn(List.of(
+                    new AppointmentView(appointmentId, "Dr A", tomorrow(),
+                            LocalTime.of(10, 0), LocalTime.of(11, 0), 1, null)));
+
+            service.handle(CLINIC, text("what are your fees?"));
+
+            HandoffNotifier.HandoffRequest request = verifyHandoffRequested(Reason.UNRECOGNISED_TEXT);
+            assertThat(request.lastMessageSummary()).isEqualTo("what are your fees?");
+            assertThat(request.activeAppointmentId()).isEqualTo(appointmentId);
+            assertThat(request.appointmentSummary()).contains("Dr A").contains("10:00 AM - 11:00 AM");
         }
 
         @Test
@@ -270,7 +302,7 @@ class ConversationServiceUnitTests {
             service.handle(CLINIC, text("thanks, see you"));
 
             assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
-            verify(handoff).requested(CLINIC, PHONE);
+            verifyHandoffRequested(Reason.UNRECOGNISED_TEXT);
         }
 
         @ParameterizedTest
@@ -284,7 +316,7 @@ class ConversationServiceUnitTests {
 
             assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
             assertThat(savedContext()).isEqualTo(SessionContext.empty());
-            verify(handoff).requested(CLINIC, PHONE);
+            verifyHandoffRequested(Reason.UNRECOGNISED_TEXT);
         }
 
         @ParameterizedTest
@@ -295,7 +327,7 @@ class ConversationServiceUnitTests {
             service.handle(CLINIC, media(type));
 
             assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
-            verify(handoff).requested(CLINIC, PHONE);
+            verifyHandoffRequested(Reason.UNSUPPORTED_MEDIA);
         }
 
         @Test
@@ -307,7 +339,9 @@ class ConversationServiceUnitTests {
 
             verify(sessions, never()).save(any(), any(), any());
             verify(sessions, org.mockito.Mockito.times(2)).touchInbound(SESSION_ID);
-            verifyNoInteractions(handoff);
+            // Issue #25: repeat messages record activity but never re-notify staff.
+            verify(handoff, org.mockito.Mockito.times(2)).patientMessagedDuringHandoff(CLINIC, PHONE);
+            verify(handoff, never()).requested(any());
         }
 
         @Test
@@ -318,6 +352,8 @@ class ConversationServiceUnitTests {
 
             assertThat(optionIds(out.get(0))).containsExactly("book", "myappts", "reception");
             assertThat(savedState()).isEqualTo(State.IDLE);
+            verify(handoff).episodeEnded(CLINIC, PHONE, "PATIENT_LEFT_HANDOFF");
+            verify(handoff, never()).requested(any());
         }
 
         @Test
@@ -335,7 +371,8 @@ class ConversationServiceUnitTests {
             assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
             assertThat(savedState()).isEqualTo(State.IDLE);
             verify(bookingService).cancel(CLINIC.id(), PATIENT_ID, appointmentId);
-            verifyNoInteractions(handoff);
+            verify(handoff).episodeEnded(CLINIC, PHONE, "PATIENT_LEFT_HANDOFF");
+            verify(handoff, never()).requested(any());
         }
 
         @Test
@@ -350,7 +387,8 @@ class ConversationServiceUnitTests {
             assertThat(body(out.get(0))).contains("no longer active").contains("No change was made");
             assertThat(optionIds(out.get(1))).containsExactly("book", "myappts", "reception");
             assertThat(savedState()).isEqualTo(State.IDLE);
-            verifyNoInteractions(handoff);
+            verify(handoff).episodeEnded(CLINIC, PHONE, "PATIENT_LEFT_HANDOFF");
+            verify(handoff, never()).requested(any());
         }
 
         @Test
@@ -362,6 +400,7 @@ class ConversationServiceUnitTests {
 
             assertThat(optionIds(out.get(0))).containsExactly("book", "myappts", "reception");
             assertThat(savedState()).isEqualTo(State.IDLE);
+            verify(handoff).episodeEnded(CLINIC, PHONE, "HANDOFF_TIMEOUT");
         }
     }
 
@@ -859,7 +898,7 @@ class ConversationServiceUnitTests {
             service.handle(CLINIC, text("talk to reception"));
 
             assertThat(savedState()).isEqualTo(State.HUMAN_HANDOFF);
-            verify(handoff).requested(CLINIC, PHONE);
+            verifyHandoffRequested(Reason.RECEPTION_COMMAND);
         }
 
         @Test
@@ -972,7 +1011,8 @@ class ConversationServiceUnitTests {
             assertThat(optionIds(out.get(0))).containsExactlyElementsOf(dateListIds());
             assertThat(savedState()).isEqualTo(State.AWAITING_DATE);
             assertThat(savedContext()).isEqualTo(rescheduleCtx(DR_A));
-            verifyNoInteractions(handoff);
+            verify(handoff).episodeEnded(CLINIC, PHONE, "PATIENT_LEFT_HANDOFF");
+            verify(handoff, never()).requested(any());
         }
 
         @Test
