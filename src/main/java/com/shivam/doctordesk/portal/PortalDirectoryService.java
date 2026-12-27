@@ -660,8 +660,14 @@ public class PortalDirectoryService {
     }
 
     private static String requireContactEmail(String email) {
+        // Manual shape check, no regex on user input (CodeQL polynomial-ReDoS).
         String trimmed = email.strip().toLowerCase(Locale.ROOT);
-        if (trimmed.length() > 254 || !trimmed.matches("[^@\\s]+@[^@\\s]+\\.[^@\\s]+")) {
+        int at = trimmed.indexOf('@');
+        int dot = trimmed.lastIndexOf('.');
+        boolean valid = trimmed.length() <= 254 && at > 0 && at == trimmed.lastIndexOf('@')
+                && dot > at + 1 && dot < trimmed.length() - 1
+                && trimmed.chars().noneMatch(Character::isWhitespace);
+        if (!valid) {
             throw PortalException.badRequest("contactEmail is not a valid email address.");
         }
         return trimmed;
