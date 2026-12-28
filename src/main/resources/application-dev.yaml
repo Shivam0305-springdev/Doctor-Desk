@@ -1,0 +1,6 @@
+# Dev profile (issue #59): rich seed data, dev only.
+# Run with: ./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
+# The default/prod profile only loads db/migration (schema, no seed).
+spring:
+  flyway:
+    locations: classpath:db/migration,classpath:db/migration-dev

@@ -27,7 +27,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Bootstrap seeding, WhatsApp password-reset delivery and the V14
+ * Bootstrap seeding, WhatsApp password-reset delivery and the auth DDL (V1 baseline per #59)
  * migration shape (issue #33).
  */
 class AuthBootstrapAndDeliveryTests {
@@ -106,9 +106,9 @@ class AuthBootstrapAndDeliveryTests {
     }
 
     @Test
-    void migrationV14DefinesAuthTablesAndConstraints() throws Exception {
+    void baselineDefinesAuthTablesAndConstraints() throws Exception {
         String sql = Files.readString(Path.of(
-                "src/main/resources/db/migration/V14__clinic_auth.sql"));
+                "src/main/resources/db/migration/V1__init_schema.sql"));
         assertThat(sql)
                 .contains("CREATE TABLE t_clinic_user")
                 .contains("password_hash")
