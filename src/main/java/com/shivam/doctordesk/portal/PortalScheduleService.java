@@ -101,9 +101,26 @@ public class PortalScheduleService {
         }
     }
 
-    /** Clinic settings the portal may read; {@code slotDurationMins} is the default consult length. */
+    /**
+     * Clinic settings the portal may read; {@code slotDurationMins} is the
+     * default consult length. Issue #38 adds the patient-facing profile
+     * (display name, address, city, contact, consultation fee, services,
+     * FAQ) and its {@code profileVersion} — the ETag source for the AI
+     * service context. The five-field constructor is the issue #35 shape,
+     * kept for schedule-only callers.
+     */
     public record ClinicView(UUID id, String name, String timezone, String displayPhone,
-                             int slotDurationMins) {
+                             int slotDurationMins, String displayName, String address,
+                             String city, String contactPhone, String contactEmail,
+                             Long consultationFeePaise, List<String> services,
+                             List<PortalDirectoryService.FaqEntry> faq, long profileVersion,
+                             Instant profileUpdatedAt) {
+
+        public ClinicView(UUID id, String name, String timezone, String displayPhone,
+                          int slotDurationMins) {
+            this(id, name, timezone, displayPhone, slotDurationMins, name, null, null,
+                    null, null, null, List.of(), List.of(), 1L, null);
+        }
 
         static ClinicView from(Clinic clinic) {
             return new ClinicView(clinic.id(), clinic.name(), clinic.zone().getId(),

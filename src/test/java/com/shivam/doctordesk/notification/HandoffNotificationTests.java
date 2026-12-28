@@ -128,7 +128,7 @@ class HandoffNotificationTests {
 
         handoffs = new HandoffRepository(jdbc);
         messenger = mock(OutboundMessenger.class);
-        when(messenger.send(any(), anyString(), anyString(), any())).thenReturn(SendOutcome.sent());
+        when(messenger.sendToStaff(any(), anyString(), anyString(), any())).thenReturn(SendOutcome.sent());
         clock = new MutableClock();
         service = new HandoffNotificationService(handoffs, new ClinicRepository(jdbc), messenger,
                 new HandoffAlertTemplate(null, null),
@@ -143,7 +143,7 @@ class HandoffNotificationTests {
 
     private List<OutMsg> sentMessages(int expectedSends) {
         ArgumentCaptor<OutMsg> captor = ArgumentCaptor.forClass(OutMsg.class);
-        verify(messenger, times(expectedSends)).send(any(), anyString(), anyString(), captor.capture());
+        verify(messenger, times(expectedSends)).sendToStaff(any(), anyString(), anyString(), captor.capture());
         return captor.getAllValues();
     }
 
@@ -194,7 +194,7 @@ class HandoffNotificationTests {
         notifier.patientMessagedDuringHandoff(CLINIC, PATIENT_PHONE);
         service.dispatchDue();
         assertThat(handoffs.notificationsForEpisode(episodeId.get())).hasSize(2);
-        verify(messenger, times(2)).send(any(), anyString(), anyString(), any());
+        verify(messenger, times(2)).sendToStaff(any(), anyString(), anyString(), any());
     }
 
     @Test
@@ -225,7 +225,7 @@ class HandoffNotificationTests {
     @Test
     void sendFailureIsRecordedRetriedAndTerminallyFailed() {
         service.addContact(CLINIC_ID, "Reception desk", STAFF_PHONE);
-        when(messenger.send(any(), anyString(), anyString(), any()))
+        when(messenger.sendToStaff(any(), anyString(), anyString(), any()))
                 .thenReturn(SendOutcome.failed("131047", "Re-engagement message"));
 
         UUID episodeId = notifier.requested(request(Reason.UNSUPPORTED_MEDIA, "Unsupported media: IMAGE"))
@@ -239,7 +239,7 @@ class HandoffNotificationTests {
 
         // Not due yet: no retry before the backoff elapses.
         service.dispatchDue();
-        verify(messenger, times(1)).send(any(), anyString(), anyString(), any());
+        verify(messenger, times(1)).sendToStaff(any(), anyString(), anyString(), any());
 
         clock.advance(Duration.ofSeconds(61));
         service.dispatchDue();
@@ -253,7 +253,7 @@ class HandoffNotificationTests {
     @Test
     void notificationFailureDoesNotBreakPatientFlow() {
         service.addContact(CLINIC_ID, "Reception desk", STAFF_PHONE);
-        when(messenger.send(any(), anyString(), anyString(), any()))
+        when(messenger.sendToStaff(any(), anyString(), anyString(), any()))
                 .thenThrow(new RuntimeException("meta unreachable"));
 
         ClinicRepository clinics = mock(ClinicRepository.class);
@@ -268,7 +268,9 @@ class HandoffNotificationTests {
         when(sessions.lockOrCreate(CLINIC_ID, PATIENT_PHONE)).thenReturn(
                 new ChatSession(sessionId, State.IDLE.name(), "{}", OffsetDateTime.now()));
         ConversationService conversation = new ConversationService(clinics, booking, sessions,
-                messageLog, mock(BookingService.class), notifier, TestJson.support());
+                messageLog, mock(BookingService.class), notifier,
+                mock(com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository.class),
+                TestJson.support());
 
         List<OutMsg> out = conversation.handle(CLINIC, new InboundMessage(
                 "wamid-1", PATIENT_PHONE, Kind.TEXT, "what are your fees?", null, "TEXT"));
@@ -293,7 +295,7 @@ class HandoffNotificationTests {
         assertThat(notifications.get(0).lastErrorCode())
                 .isEqualTo(HandoffNotificationService.NO_STAFF_CONTACT_ERROR_CODE);
         assertThat(notifications.get(0).recipientPhone()).isNull();
-        verify(messenger, never()).send(any(), anyString(), anyString(), any());
+        verify(messenger, never()).sendToStaff(any(), anyString(), anyString(), any());
         // Visible on the admin episode list with its notifications.
         assertThat(service.episodes(CLINIC_ID, EpisodeStatus.OPEN, 10))
                 .extracting(Episode::id).containsExactly(episodeId);
@@ -304,7 +306,7 @@ class HandoffNotificationTests {
         service.addContact(CLINIC_ID, "Reception desk", STAFF_PHONE);
         service.updateEscalationMinutes(CLINIC_ID, 15);
         UUID episodeId = notifier.requested(request(Reason.UNRECOGNISED_TEXT, "fees?")).orElseThrow();
-        verify(messenger, times(1)).send(any(), anyString(), anyString(), any());
+        verify(messenger, times(1)).sendToStaff(any(), anyString(), anyString(), any());
 
         clock.advance(Duration.ofMinutes(14));
         assertThat(service.escalateDue().escalated()).isZero();
@@ -312,7 +314,7 @@ class HandoffNotificationTests {
         clock.advance(Duration.ofMinutes(1));
         assertThat(service.escalateDue().escalated()).isEqualTo(1);
         service.dispatchDue();
-        verify(messenger, times(2)).send(any(), anyString(), anyString(), any());
+        verify(messenger, times(2)).sendToStaff(any(), anyString(), anyString(), any());
         // Same round never escalates twice.
         assertThat(service.escalateDue().escalated()).isZero();
 
@@ -354,7 +356,7 @@ class HandoffNotificationTests {
         assertThat(second).isNotEqualTo(first);
         assertThat(handoffs.notificationsForEpisode(second)).hasSize(1)
                 .allSatisfy(n -> assertThat(n.status()).isEqualTo(NotificationStatus.SENT));
-        verify(messenger, times(2)).send(any(), anyString(), anyString(), any());
+        verify(messenger, times(2)).sendToStaff(any(), anyString(), anyString(), any());
     }
 
     @Test
@@ -375,7 +377,7 @@ class HandoffNotificationTests {
         // Repeat emergency messages in the same episode do not re-notify.
         notifier.requested(request(Reason.EMERGENCY, "chest pain again"));
         assertThat(handoffs.notificationsForEpisode(episodeId)).hasSize(2);
-        verify(messenger, times(2)).send(any(), anyString(), anyString(), any());
+        verify(messenger, times(2)).sendToStaff(any(), anyString(), anyString(), any());
     }
 
     @Test

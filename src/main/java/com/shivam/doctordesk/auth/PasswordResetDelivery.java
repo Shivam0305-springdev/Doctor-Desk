@@ -69,7 +69,7 @@ class WhatsAppPasswordResetDelivery implements PasswordResetDelivery {
                 + ". Use this " + secret
                 + " . It expires in " + Math.max(1, properties.passwordResetTtlSeconds() / 60)
                 + " minutes and can be used once. Ignore this message if you did not ask for it.";
-        outbound.send(clinic.get(), Phone.e164(user.phone()),
+        outbound.sendToStaff(clinic.get(), Phone.e164(user.phone()),
                 "password-reset:" + resetTokenId, MessageFactory.text(body));
     }
 }

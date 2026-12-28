@@ -200,7 +200,7 @@ public class HandoffNotificationService {
         SendOutcome outcome;
         try {
             OutMsg message = buildMessage(clinic.get(), episode, notification);
-            outcome = messenger.send(clinic.get(), notification.recipientPhone(),
+            outcome = messenger.sendToStaff(clinic.get(), notification.recipientPhone(),
                     notification.idempotencyKey(), message);
         } catch (RuntimeException e) {
             outcome = SendOutcome.failed("DISPATCH_ERROR", e.getClass().getSimpleName());

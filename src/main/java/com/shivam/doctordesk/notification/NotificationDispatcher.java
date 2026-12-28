@@ -176,6 +176,14 @@ public class NotificationDispatcher {
             outbox.markSent(entry.id(), clock.instant());
             return OneResult.SENT;
         }
+        if (outcome.blockedByOptOut()) {
+            // STOP recorded after this notice was queued (issue #38): the
+            // opt-out gate blocked the send, retrying would only block
+            // again. Recorded FAILED so reception follows up manually.
+            outbox.markFailed(entry.id(), outcome.errorCode(), outcome.errorMessage());
+            LOG.info("Notification {} ({}) blocked: patient opted out", entry.id(), entry.kind());
+            return OneResult.FAILED;
+        }
         if (entry.attempts() >= properties.maxAttempts()) {
             outbox.markFailed(entry.id(), outcome.errorCode(), outcome.errorMessage());
             LOG.warn("Notification {} failed after {} attempts code={} to={}",

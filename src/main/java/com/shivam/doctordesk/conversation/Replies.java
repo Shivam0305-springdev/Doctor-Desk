@@ -285,8 +285,24 @@ final class Replies {
                 + "Type 'menu' to restart the bot.");
     }
 
+    /** STOP confirmation: the one message that still goes out after opt-out. */
+    static OutMsg optedOut(Clinic c) {
+        return MessageFactory.textExemptFromOptOut(
+                "You have been unsubscribed from " + c.name() + " WhatsApp messages.\n"
+                        + "You will no longer receive appointment reminders or updates here.\n"
+                        + "Send START anytime to subscribe again, or call the clinic: "
+                        + c.displayPhone());
+    }
+
+    static OutMsg optedIn(Clinic c) {
+        return MessageFactory.text(
+                "Welcome back! You are subscribed to " + c.name()
+                        + " WhatsApp messages again.");
+    }
+
     static OutMsg emergency(Clinic c) {
-        return MessageFactory.text("⚠️ If this is a medical emergency, call 112 immediately "
+        // Safety reply: exempt from the opt-out gate (issue #38).
+        return MessageFactory.textExemptFromOptOut("⚠️ If this is a medical emergency, call 112 immediately "
                 + "(or 108 for an ambulance) or go to the nearest hospital emergency department.\n"
                 + "Clinic: " + c.displayPhone() + "\n"
                 + "This bot is not an emergency service.");

@@ -14,6 +14,7 @@ import org.mockito.ArgumentCaptor;
 import com.shivam.doctordesk.common.JsonSupport;
 import com.shivam.doctordesk.infrastructure.persistence.ClinicRepository.Clinic;
 import com.shivam.doctordesk.infrastructure.persistence.MessageLogRepository;
+import com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository;
 import com.shivam.doctordesk.support.TestJson;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -34,6 +35,7 @@ class OutboundMessengerUnitTests {
 
     private WhatsAppClient client;
     private MessageLogRepository messageLog;
+    private PortalDirectoryRepository directory;
     private JsonSupport json;
     private OutboundMessenger messenger;
 
@@ -41,8 +43,9 @@ class OutboundMessengerUnitTests {
     void setUp() {
         client = mock(WhatsAppClient.class);
         messageLog = mock(MessageLogRepository.class);
+        directory = mock(PortalDirectoryRepository.class);
         json = TestJson.support();
-        messenger = new OutboundMessenger(client, messageLog, json);
+        messenger = new OutboundMessenger(client, messageLog, directory, json);
     }
 
     @Test
@@ -138,5 +141,38 @@ class OutboundMessengerUnitTests {
                 .contains("cancelyes_" + appointmentId)
                 .contains("Test Clinic")
                 .contains("Dr Rao");
+    }
+
+    @Test
+    void optedOutPatientIsBlockedBeforeAnyRowOrMetaCall() {
+        when(directory.isOptedOut(CLINIC.id(), TO)).thenReturn(true);
+
+        OutboundMessenger.SendOutcome outcome =
+                messenger.send(CLINIC, TO, "reminder:1", MessageFactory.text("reminder"));
+
+        assertThat(outcome.outcome()).isEqualTo(OutboundMessenger.Outcome.FAILED);
+        assertThat(outcome.errorCode()).isEqualTo(OutboundMessenger.OPTED_OUT_ERROR_CODE);
+        assertThat(outcome.blockedByOptOut()).isTrue();
+        assertThat(outcome.deliveredOrRecorded()).isFalse();
+        verifyNoInteractions(client);
+        verifyNoInteractions(messageLog);
+    }
+
+    @Test
+    void optOutExemptAndStaffSendsStillGoOut() {
+        when(directory.isOptedOut(CLINIC.id(), TO)).thenReturn(true);
+        when(messageLog.insertOutboundPending(any(), any(), any(), any(), any(), any()))
+                .thenReturn(Optional.of(UUID.randomUUID()));
+        when(client.send(any(), any()))
+                .thenReturn(new WhatsAppClient.SendResult(true, "wamid.OUT", null, null));
+
+        // STOP confirmation / emergency safety reply.
+        assertThat(messenger.send(CLINIC, TO, "stop:confirm",
+                MessageFactory.textExemptFromOptOut("unsubscribed")).outcome())
+                .isEqualTo(OutboundMessenger.Outcome.SENT);
+        // Staff alert to a number that is also an opted-out patient.
+        assertThat(messenger.sendToStaff(CLINIC, TO, "handoff:alert",
+                MessageFactory.text("patient waiting")).outcome())
+                .isEqualTo(OutboundMessenger.Outcome.SENT);
     }
 }
