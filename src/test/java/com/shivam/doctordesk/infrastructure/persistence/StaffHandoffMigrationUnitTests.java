@@ -12,7 +12,7 @@ import com.shivam.doctordesk.infrastructure.persistence.HandoffRepository.StaffA
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Guards migration V13 (issue #26) against drift from the Java staff
+ * Guards the staff-action DDL (issue #26, now in the V1 baseline per #59) against drift from the Java staff
  * handoff model: the audit table with actor, idempotency uniqueness,
  * outbound link, action/status check constraints, and the queue/window
  * indexes must stay in the DDL.
@@ -21,8 +21,8 @@ class StaffHandoffMigrationUnitTests {
 
     private static String migrationSql() throws IOException {
         try (InputStream in = StaffHandoffMigrationUnitTests.class
-                .getResourceAsStream("/db/migration/V13__handoff_staff_actions.sql")) {
-            assertThat(in).as("V13 migration on classpath").isNotNull();
+                .getResourceAsStream("/db/migration/V1__init_schema.sql")) {
+            assertThat(in).as("V1 baseline on classpath").isNotNull();
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
     }

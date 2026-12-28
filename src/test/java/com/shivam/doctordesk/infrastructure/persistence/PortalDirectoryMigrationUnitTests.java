@@ -15,12 +15,23 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class PortalDirectoryMigrationUnitTests {
 
+
+    // Issue #59: CREATE TABLE statements live in the V1 baseline; the
+    // ALTERs stayed in this version's script. Guard both together.
+    private static String baselineSql() throws IOException {
+        try (InputStream in = PortalDirectoryMigrationUnitTests.class
+                .getResourceAsStream("/db/migration/V1__init_schema.sql")) {
+            assertThat(in).as("V1 baseline on classpath").isNotNull();
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
     private static String migrationSql() throws IOException {
         try (InputStream in = PortalDirectoryMigrationUnitTests.class
                 .getResourceAsStream(
                         "/db/migration/V19__portal_patient_directory_and_clinic_profile.sql")) {
             assertThat(in).as("V19 migration on classpath").isNotNull();
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            return baselineSql() + new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
 

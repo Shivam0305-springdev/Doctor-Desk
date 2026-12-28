@@ -27,16 +27,21 @@ The application package root is `com.shivam.doctordesk`:
 
 ## Database migrations
 
-Flyway runs migrations from `src/main/resources/db/migration`:
+Flyway runs schema migrations from `src/main/resources/db/migration`
+(consolidated `V1__init_schema.sql` baseline plus ALTER-only scripts;
+issue #59). No seed data runs in the default/prod profile.
 
-- `V1__incoming_payload_log.sql` — Meta callback audit log
-- `V2__baseline_clinic_tables.sql` — clinic and booking tables
-- `V3__outbound_message_trace.sql` — outbound message trace
-- `V4__seed_pilot_test_data.sql` — pilot seed data
+For local development, the `dev` profile additionally loads rich seed
+data from `src/main/resources/db/migration-dev` (demo clinics, patients,
+appointments and portal logins — see `docs/DEV_SEED.md`):
 
-Keep local seed data in a separate development profile or seed script when it is not appropriate for production.
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
+```
 
-Before starting a pilot, replace placeholder phone numbers and IDs in the seed data with the clinic's WhatsApp Phone Number ID. Inbound clinics are matched using `metadata.phone_number_id`.
+Before starting a pilot, create the real clinic row with the clinic's
+WhatsApp Phone Number ID. Inbound clinics are matched using
+`metadata.phone_number_id`.
 
 ## Environment configuration
 
@@ -88,7 +93,7 @@ curl -i "http://localhost:8080/webhook?hub.mode=subscribe&hub.verify_token=$WA_V
 
 ## Operational notes
 
-- Pilot seed windows are dated; for production, define doctor schedule templates through the admin API (issue #32) and windows are generated automatically 14 days ahead (see README).
+- Dev seed windows are anchored to the first run (reset the dev DB to re-anchor, see `docs/DEV_SEED.md`); for production, define doctor schedule templates through the admin API (issue #32) and windows are generated automatically 14 days ahead (see README).
 - The atomic booking update prevents two patients from taking the final seat.
 - A session is locked while a patient message is processed.
 - Sending occurs after the database transaction commits.
