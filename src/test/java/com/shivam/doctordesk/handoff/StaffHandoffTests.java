@@ -428,7 +428,10 @@ class StaffHandoffTests {
 
     @Test
     void returnRacingPatientMessageLosesNothingAndSendsOneNotice() throws Exception {
-        UUID sessionId = seedWaiting(PHONE, T0.minus(Duration.ofMinutes(20)));
+        // ConversationService reads the real clock for the 12h handoff
+        // timeout, so seed relative to now — a fixed date turns this into
+        // a time-bomb once real time passes T0 + 12h (CI broke 28 Dec).
+        UUID sessionId = seedWaiting(PHONE, Instant.now().minus(Duration.ofMinutes(20)));
         CountDownLatch patientInsideTx = new CountDownLatch(1);
         CountDownLatch releasePatient = new CountDownLatch(1);
         HandoffNotifier notifier = mock(HandoffNotifier.class);
