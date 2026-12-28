@@ -357,6 +357,24 @@ public class BookingStepDefinitions {
         }
     }
 
+
+    /** Opt-out directory fake: nobody is opted out in cucumber scenarios. */
+    private static com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository fakeDirectory() {
+        return new com.shivam.doctordesk.infrastructure.persistence.PortalDirectoryRepository(null) {
+            @Override
+            public boolean isOptedOut(UUID clinicId, String phoneE164) {
+                return false;
+            }
+
+            @Override
+            public java.util.List<UUID> setOptedOutByPhone(UUID clinicId, String phoneE164,
+                                                           boolean optedOut, String source,
+                                                           java.time.Instant at) {
+                return java.util.List.of();
+            }
+        };
+    }
+
     // ------------------------------------------------------------ scenario state
 
     private final FakeClinicRepository clinics = new FakeClinicRepository();
@@ -368,7 +386,7 @@ public class BookingStepDefinitions {
     private final ConversationService service = new ConversationService(
             clinics, booking, sessions, messageLog, new BookingService(booking, new com.shivam.doctordesk.infrastructure.persistence.UnavailabilityAuditRepository(null) {
                 @Override public int recordPatientResponse(UUID c, UUID a, EventType t) { return 0; }
-            }), handoff, json);
+            }), handoff, fakeDirectory(), json);
 
     private Clinic clinic;
     private String patientPhone = "+919999999999";
@@ -661,7 +679,7 @@ public class BookingStepDefinitions {
     @When("outbound sending is retried for inbound wamid {string}")
     public void outboundRetried(String wamid) {
         whatsAppClient = new FakeWhatsAppClient(json);
-        OutboundMessenger messenger = new OutboundMessenger(whatsAppClient, messageLog, json);
+        OutboundMessenger messenger = new OutboundMessenger(whatsAppClient, messageLog, fakeDirectory(), json);
         messenger.send(clinic, patientPhone, wamid + ":0", MessageFactory.text("Hello"));
     }
 
