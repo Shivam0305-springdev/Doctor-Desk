@@ -12,7 +12,7 @@ import com.shivam.doctordesk.infrastructure.persistence.NotificationOutboxReposi
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Guards migrations V7 (issue #16) and V8 (issue #18) against drift from
+ * Guards the outbox DDL (issue #16, now in the V1 baseline per #59) and V8 (issue #18) against drift from
  * the Java outbox model: the idempotency-key uniqueness, notice-kind and
  * status check constraints and dispatch / reminder / follow-up indexes
  * the queue relies on must stay in the DDL.
@@ -20,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class NotificationOutboxMigrationUnitTests {
 
     private static String migrationSql() throws IOException {
-        return migrationSql("/db/migration/V7__notification_outbox.sql");
+        return migrationSql("/db/migration/V1__init_schema.sql"); // was V7, consolidated in #59
     }
 
     private static String migrationSql(String path) throws IOException {

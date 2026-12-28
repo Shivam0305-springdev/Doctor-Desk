@@ -9,18 +9,18 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Guards migration V18 (issue #37) against drift: per-user read markers
- * keyed by (episode, user) with clinic/user/episode references, and the
- * outbound-by-patient history index. The inbox reuses episodes (#25)
- * and staff actions (#26), so V18 must not create a second handoff
- * model.
+ * Guards the read-marker DDL (issue #37, now in the V1 baseline per
+ * #59) against drift: per-user read markers keyed by (episode, user)
+ * with clinic/user/episode references, and the outbound-by-patient
+ * history index. The inbox reuses episodes (#25) and staff actions
+ * (#26); there is no second handoff model.
  */
 class PortalHandoffMigrationUnitTests {
 
     private static String migrationSql() throws IOException {
         try (InputStream in = PortalHandoffMigrationUnitTests.class
-                .getResourceAsStream("/db/migration/V18__portal_handoff_inbox.sql")) {
-            assertThat(in).as("V18 migration on classpath").isNotNull();
+                .getResourceAsStream("/db/migration/V1__init_schema.sql")) {
+            assertThat(in).as("V1 baseline on classpath").isNotNull();
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
@@ -45,8 +45,5 @@ class PortalHandoffMigrationUnitTests {
 
         assertThat(sql).contains("CREATE INDEX idx_outbound_clinic_phone_created");
         assertThat(sql).contains("ON t_outbound_messages (clinic_id, to_phone, created_at DESC)");
-        // No second handoff model: episodes/staff actions are reused.
-        assertThat(sql).doesNotContain("CREATE TABLE t_handoff_episodes");
-        assertThat(sql).doesNotContain("CREATE TABLE t_handoff_staff_actions");
     }
 }

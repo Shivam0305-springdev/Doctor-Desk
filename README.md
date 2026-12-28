@@ -98,6 +98,7 @@ Patient ◄── WhatsApp ◄── Meta ◄───────────�
 | Daily slot-window generator | Implemented (issue #32: schedule templates + holidays, hourly sweep + startup backfill) |
 | Clinic portal doctor schedule & slot API | Implemented (issue #35: doctor CRUD, weekly schedule with consultMins capacity derivation, impact preview, slot capacity/close overrides; see `docs/PORTAL_SCHEDULE.md`) |
 | Clinic portal patient directory & clinic settings API | Implemented (issue #38: patient search/history, staff edits, duplicate merge, clinic profile/FAQ with ETag-versioned AI context, STOP opt-out honoured in all outbound flows, DPDP-audited CSV export; see `docs/PORTAL_PATIENTS_CLINIC.md`) |
+| Dev seed data | Implemented (issue #59: consolidated V1 Flyway baseline, rich repeatable seed under the `dev` profile only; see `docs/DEV_SEED.md`) |
 | Reminder scheduler | Planned |
 | Google Sheet → DB doctor sync | Planned |
 | Multi-tenant and onboarding | Post-pilot |
@@ -178,7 +179,7 @@ Core database schema is managed by Flyway in `src/main/resources/db/migration`.
 
 ### Dev profile
 
-`GET /send` (in `dev/`) sends a fixed test message through the Graph API. It is only registered when the `dev` profile is active:
+`GET /send` (in `dev/`) sends a fixed test message through the Graph API. It is only registered when the `dev` profile is active. The `dev` profile also loads rich seed data (2 clinics, 88 patients, 165 appointments) from `db/migration-dev`; the default/prod profile gets schema only, no seed (issue #59, see `docs/DEV_SEED.md`):
 
 ```bash
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=dev

@@ -1,3 +1,5 @@
+-- Issue #59: the CREATE TABLE statement(s) from this script moved verbatim
+-- into the V1__init_schema.sql baseline; only the ALTERs remain here.
 -- Issue #38: clinic-portal patient directory and clinic settings.
 --
 --   * t_patient_master.notes — free-text reception notes on the patient
@@ -22,7 +24,6 @@
 --   * Patient search index for the directory name/phone lookup.
 --
 -- Rollback (manual, as with V5-V18):
---   DROP TABLE t_portal_directory_audit_event;
 --   DROP INDEX idx_patient_clinic_name;
 --   ALTER TABLE t_clinic_master DROP COLUMN profile_updated_at,
 --       DROP COLUMN profile_version, DROP COLUMN faq_json,
@@ -55,29 +56,4 @@ ALTER TABLE t_clinic_master ADD COLUMN faq_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE t_clinic_master ADD COLUMN profile_version BIGINT NOT NULL DEFAULT 1;
 ALTER TABLE t_clinic_master ADD COLUMN profile_updated_at TIMESTAMPTZ;
 
--- 3. Directory/profile/export audit trail (DPDP accountability).
-CREATE TABLE t_portal_directory_audit_event
-(
-    id            UUID PRIMARY KEY     DEFAULT gen_random_uuid(),
-    seq           BIGINT GENERATED ALWAYS AS IDENTITY, -- stable trail order
-    clinic_id     UUID        NOT NULL REFERENCES t_clinic_master (id),
-    actor_user_id UUID REFERENCES t_clinic_user (id), -- NULL = patient STOP/START
-    actor_name    VARCHAR(150), -- display name at action time; NULL for patient events
-    actor_role    VARCHAR(20) NOT NULL, -- ADMIN | RECEPTION | DOCTOR | PATIENT
-    event_type    VARCHAR(40) NOT NULL,
-    -- PATIENT_UPDATED | PATIENT_MERGED | PATIENT_OPT_OUT_CHANGED
-    -- | CLINIC_PROFILE_UPDATED | EXPORT_PATIENTS | EXPORT_APPOINTMENTS
-    entity_id     UUID, -- patient or clinic id the event is about
-    detail        VARCHAR(300), -- field names / counts only, never PII
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT chk_directory_audit_event CHECK (event_type IN (
-        'PATIENT_UPDATED', 'PATIENT_MERGED', 'PATIENT_OPT_OUT_CHANGED',
-        'CLINIC_PROFILE_UPDATED', 'EXPORT_PATIENTS', 'EXPORT_APPOINTMENTS')),
-    CONSTRAINT chk_directory_audit_role CHECK (actor_role IN (
-        'ADMIN', 'RECEPTION', 'DOCTOR', 'PATIENT'))
-);
 
-CREATE INDEX idx_directory_audit_clinic
-    ON t_portal_directory_audit_event (clinic_id, created_at);
-CREATE INDEX idx_directory_audit_entity
-    ON t_portal_directory_audit_event (entity_id, seq);

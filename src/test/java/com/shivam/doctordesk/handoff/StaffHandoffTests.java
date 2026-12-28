@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -85,7 +86,10 @@ class StaffHandoffTests {
     private static final UUID OTHER_CLINIC_ID = UUID.randomUUID();
     private static final String PHONE = "+919800000001";
     private static final String PHONE2 = "+919800000002";
-    private static final Instant T0 = Instant.parse("2026-12-27T10:00:00Z");
+    // Relative to now: ConversationService applies its 12-hour handoff
+    // timeout against the real clock, so a fixed calendar date turns
+    // this suite into a time bomb the next day (found 2026-12-28, #59).
+    private static final Instant T0 = Instant.now().truncatedTo(ChronoUnit.SECONDS);
     private static final Clinic CLINIC = new Clinic(CLINIC_ID, "Test Clinic", "pnid-1",
             "+918000000000", ZoneId.of("Asia/Kolkata"), 15);
 
@@ -424,7 +428,10 @@ class StaffHandoffTests {
 
     @Test
     void returnRacingPatientMessageLosesNothingAndSendsOneNotice() throws Exception {
-        UUID sessionId = seedWaiting(PHONE, T0.minus(Duration.ofMinutes(20)));
+        // ConversationService reads the real clock for the 12h handoff
+        // timeout, so seed relative to now — a fixed date turns this into
+        // a time-bomb once real time passes T0 + 12h (CI broke 28 Dec).
+        UUID sessionId = seedWaiting(PHONE, Instant.now().minus(Duration.ofMinutes(20)));
         CountDownLatch patientInsideTx = new CountDownLatch(1);
         CountDownLatch releasePatient = new CountDownLatch(1);
         HandoffNotifier notifier = mock(HandoffNotifier.class);
